@@ -1,7 +1,7 @@
 # iOSForge Roadmap
 
 Dependency-driven research and engineering roadmap oriented toward a **working jailbreak with Sileo** for:
-- **Device:** iPhone 15 Pro Max (`iPhone16,2`) | **SoC:** Apple A17 Pro (ARM64e) | **OS:** iOS 27.0 | **Expected Build:** `24A437` (**UNVERIFIED**)
+- **Device:** iPhone 15 Pro Max (`iPhone16,2`, `D84AP`) | **SoC:** Apple A17 Pro (`T8130`, ARM64e, SPTM/TXM) | **OS:** iOS 27.0 | **Release Build:** `24A437` (public release confirmed, **unsigned**; physical device **UNVERIFIED**)
 
 *Model/effort defaults follow the Token-Saving Policy in [AGENTS.md](../AGENTS.md) (Medium-first; escalate to High only for hard architecture/kernel/security tasks). Individual tasks are evaluated against technical evidence and applicable safety requirements.*
 
@@ -10,11 +10,13 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 ## Completed Local Work
 
 - [x] **Foundation & Policies:** `README.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `CONTRIBUTING.md`, `SECURITY.md`, `docs/ARCHITECTURE.md`, `docs/decisions/0001-project-scope.md`, and `hotd0g/` relocation with attribution to `lostfnm`.
-- [x] **M2 Deliverable — `tools/macho-inspect/`:** Zero-dependency C11 Mach-O / Universal (Fat/Fat64) binary inspector CLI; passed 3-worker review and **115/115** macOS ASan/UBSan tests. *(Uncommitted locally.)*
+- [x] **M2 Deliverable — `tools/macho-inspect/`:** Zero-dependency C11 Mach-O / Universal (Fat/Fat64) binary inspector CLI; passed 3-worker review and **115/115** macOS ASan/UBSan tests (`3354fe0`, pushed to `origin/main`).
+- [x] **M0 Public Target Profile:** Recorded `iPhone16,2` / A17 Pro (`T8130`) / iOS 27.0 (`24A437`, unsigned) profile and open unknowns in `docs/research/m0-target-profile.md` (physical device build confirmation pending owner check).
+- [x] **M1 Existing Landscape:** Synthesized open-source ecosystem matrix (Procursus, Sileo, ElleKit, Dopamine, RootHide, palera1n), `hotd0g` assessment, and A17 Pro / iOS 27.0 blockers in `docs/research/m1-landscape.md`.
 
 ---
 
-## M0 — Target Verification *(Active / Next)*
+## M0 — Target Verification *(Public Profile Done; Physical Device Check Pending)*
 - **Objective:** Verify exact target hardware/firmware identity (`iPhone16,2`, A17 Pro, iOS 27.0, build `24A437` — currently **UNVERIFIED**) and corresponding Darwin/XNU kernel version.
 - **Jailbreak Contribution:** Establishes ground-truth target parameters so no downstream compatibility or architecture decision rests on wrong firmware/SoC assumptions.
 - **Prerequisites:** Repository foundation ready.
@@ -26,7 +28,7 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 - **Agent Assignment:** Gemini (`Gemini 4 Carbon`/`Neon`, Medium) + Tech Lead (`Gemini 4 Neon`, Medium).
 - **Estimated Time:** 1–2 days.
 
-## M1 — Existing Jailbreak & Vulnerability Landscape
+## M1 — Existing Jailbreak & Vulnerability Landscape *(Completed)*
 - **Objective:** Audit existing public iOS research and components (`hotd0g`, sandbox escapes, public kernel research, prior jailbreak architectures, Procursus, Sileo, ElleKit).
 - **Jailbreak Contribution:** Identifies reusable open-source building blocks and clarifies exact gaps between user-space/sandbox primitives and kernel-level requirements.
 - **Prerequisites:** M0.
@@ -50,7 +52,7 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 - **Agent Assignment:** Claude (`Sonnet 5.5`, Medium) + Gemini (`Gemini 4 Carbon`/`Neon`, Medium).
 - **Estimated Time:** 1–2 weeks.
 
-## M3 — XNU, ARM64 & Platform Security Architecture
+## M3 — XNU, ARM64 & Platform Security Architecture *(Next)*
 - **Objective:** Document XNU (Mach, BSD, VM, IPC), ARM64/ARM64e, and A17 Pro security layers (Secure Boot, Code Signing, AMFI, Sandbox, PAC, SPTM/PPL).
 - **Jailbreak Contribution:** Maps the exact privilege boundaries and hardware/kernel mitigations that any A17 Pro / iOS 27.0 architecture must account for.
 - **Prerequisites:** M0, M2.
