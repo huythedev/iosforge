@@ -21,7 +21,7 @@ iosforge/
 │       ├── Makefile
 │       ├── README.md
 │       ├── src/               # macho_parser.h, macho_parser.c, main.c
-│       └── tests/             # test_macho_inspect.c (115 unit tests, ASan/UBSan)
+│       └── tests/             # test_macho_inspect.c (170 unit tests, ASan/UBSan)
 └── hotd0g/                    # Preserved upstream PoC & writeup by lostfnm/hotd0g (GPLv3)
     ├── LICENSE                # GNU GPLv3 (original upstream license)
     ├── README.md              # Original hotd0g writeup with author attribution
@@ -43,8 +43,8 @@ iosforge/
 - Maintains lightweight Architecture Decision Records under `docs/decisions/`.
 
 ### `tools/macho-inspect` (Mach-O Binary Inspector CLI)
-- Zero-dependency C11 read-only parser and CLI for 64-bit Mach-O and Universal (Fat/Fat64) Apple binaries.
-- Two-pass validation-before-output architecture with overflow-safe bounds checks, terminal escape sanitization, `O_NONBLOCK` file opening, ARM64E/ARM64E_X1 decoding, and 115 ASan/UBSan unit tests.
+- Zero-dependency C11 read-only parser and CLI for 64-bit Mach-O, Universal (Fat/Fat64), and `LC_CODE_SIGNATURE` SuperBlob (CodeDirectory + Entitlements XML via `--entitlements`).
+- Two-pass validation-before-output architecture with overflow-safe bounds checks, terminal escape sanitization, `O_NONBLOCK` file opening, ARM64E/ARM64E_X1 decoding, and 170 ASan/UBSan unit tests.
 
 ### Preserved Upstream Reference (`hotd0g/`)
 - Originally inherited from commit `7419636` (`upstream`: `lostfnm/hotd0g`, author: `lostfnm`, license: GPLv3) and relocated into `hotd0g/` with full git rename tracking and explicit attribution.

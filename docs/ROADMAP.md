@@ -10,9 +10,10 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 ## Completed Local Work
 
 - [x] **Foundation & Policies:** `README.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `CONTRIBUTING.md`, `SECURITY.md`, `docs/ARCHITECTURE.md`, `docs/decisions/0001-project-scope.md`, and `hotd0g/` relocation with attribution to `lostfnm`.
-- [x] **M2 Deliverable — `tools/macho-inspect/`:** Zero-dependency C11 Mach-O / Universal (Fat/Fat64) binary inspector CLI; passed 3-worker review and **115/115** macOS ASan/UBSan tests (`3354fe0`, pushed to `origin/main`).
+- [x] **M2 Deliverable — `tools/macho-inspect/`:** Zero-dependency C11 Mach-O / Universal (Fat/Fat64) + `LC_CODE_SIGNATURE` SuperBlob / CodeDirectory / Entitlements XML inspector CLI; **170/170** macOS ASan/UBSan tests passing, verified against `otool` and `codesign`.
 - [x] **M0 Public Target Profile:** Recorded `iPhone16,2` / A17 Pro (`T8130`) / iOS 27.0 (`24A437`, unsigned) profile and open unknowns in `docs/research/m0-target-profile.md` (physical device build confirmation pending owner check).
 - [x] **M1 Existing Landscape:** Synthesized open-source ecosystem matrix (Procursus, Sileo, ElleKit, Dopamine, RootHide, palera1n), `hotd0g` assessment, and A17 Pro / iOS 27.0 blockers in `docs/research/m1-landscape.md`.
+- [x] **M3 XNU, ARM64e & Platform Security Architecture:** Documented XNU layers, ARM64e/PAC/FPAC, SPTM/TXM vs PPL, AMFI, SSV, and open-source divergence in `docs/research/m3-xnu-security-arch.md`.
 
 ---
 
@@ -40,7 +41,7 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 - **Agent Assignment:** Gemini (`Gemini 4 Neon`, Medium) + ChatGPT (`GPT-6.2 Sol`, Medium).
 - **Estimated Time:** 3–5 days.
 
-## M2 — Development Environment & Engineering Fundamentals *(In Progress — `macho-inspect` done)*
+## M2 — Development Environment & Engineering Fundamentals *(Completed)*
 - **Objective:** Build practical C, Objective-C, Swift, and Apple binary/tooling fluency on macOS M5.
 - **Jailbreak Contribution:** Provides the local build/inspection toolchain (`macho-inspect`, entitlements/code-signing parsers) needed to analyze binaries, dylibs, and bootstrap packages.
 - **Prerequisites:** Local Xcode 27.0 toolchain verified.
@@ -52,7 +53,7 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 - **Agent Assignment:** Claude (`Sonnet 5.5`, Medium) + Gemini (`Gemini 4 Carbon`/`Neon`, Medium).
 - **Estimated Time:** 1–2 weeks.
 
-## M3 — XNU, ARM64 & Platform Security Architecture *(Next)*
+## M3 — XNU, ARM64 & Platform Security Architecture *(Completed)*
 - **Objective:** Document XNU (Mach, BSD, VM, IPC), ARM64/ARM64e, and A17 Pro security layers (Secure Boot, Code Signing, AMFI, Sandbox, PAC, SPTM/PPL).
 - **Jailbreak Contribution:** Maps the exact privilege boundaries and hardware/kernel mitigations that any A17 Pro / iOS 27.0 architecture must account for.
 - **Prerequisites:** M0, M2.
@@ -64,7 +65,7 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 - **Agent Assignment:** ChatGPT (`GPT-6.2/6.3 Astra`, High) + Gemini (`Gemini 4 Neon`, Medium).
 - **Estimated Time:** 2–3 weeks.
 
-## M4 — Kernel Vulnerability Intelligence & Compatibility Assessment
+## M4 — Kernel Vulnerability Intelligence & Compatibility Assessment *(Next)*
 - **Objective:** Track public CVEs, Apple Security Advisories, researcher publications, patch histories, and SoC/firmware applicability for `iPhone16,2` / iOS 27.0.
 - **Jailbreak Contribution:** Determines whether any publicly documented vulnerability class or research lead actually applies to A17 Pro / iOS 27.0.
 - **Prerequisites:** M0, M1, M3.
