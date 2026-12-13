@@ -14,6 +14,8 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 - [x] **M0 Public Target Profile:** Recorded `iPhone16,2` / A17 Pro (`T8130`) / iOS 27.0 (`24A437`, unsigned) profile and open unknowns in `docs/research/m0-target-profile.md` (physical device build confirmation pending owner check).
 - [x] **M1 Existing Landscape:** Synthesized open-source ecosystem matrix (Procursus, Sileo, ElleKit, Dopamine, RootHide, palera1n), `hotd0g` assessment, and A17 Pro / iOS 27.0 blockers in `docs/research/m1-landscape.md`.
 - [x] **M3 XNU, ARM64e & Platform Security Architecture:** Documented XNU layers, ARM64e/PAC/FPAC, SPTM/TXM vs PPL, AMFI, SSV, and open-source divergence in `docs/research/m3-xnu-security-arch.md`.
+- [x] **M4 Kernel Vulnerability Intelligence & Compatibility Matrix:** Cataloged iOS 27.0.1–27.2.1 public advisories, researcher disclosures, and `T8130`/`24A437` compatibility gaps in `docs/research/m4-vuln-compatibility-matrix.md`.
+- [x] **M5 Feasibility & Blocker Assessment:** Completed Go/No-Go evaluation in `docs/research/m5-feasibility-assessment.md` (**NO-GO** for on-device integration due to P0 blockers + unsigned firmware; **GO** for modular offline M7–M9 engineering).
 
 ---
 
@@ -65,7 +67,7 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 - **Agent Assignment:** ChatGPT (`GPT-6.2/6.3 Astra`, High) + Gemini (`Gemini 4 Neon`, Medium).
 - **Estimated Time:** 2–3 weeks.
 
-## M4 — Kernel Vulnerability Intelligence & Compatibility Assessment *(Next)*
+## M4 — Kernel Vulnerability Intelligence & Compatibility Assessment *(Completed)*
 - **Objective:** Track public CVEs, Apple Security Advisories, researcher publications, patch histories, and SoC/firmware applicability for `iPhone16,2` / iOS 27.0.
 - **Jailbreak Contribution:** Determines whether any publicly documented vulnerability class or research lead actually applies to A17 Pro / iOS 27.0.
 - **Prerequisites:** M0, M1, M3.
@@ -77,7 +79,7 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 - **Agent Assignment:** Gemini (`Gemini 4 Neon`, High) + ChatGPT (`GPT-6.2/6.3 Astra`, High).
 - **Estimated Time:** Ongoing (initial baseline: 1–2 weeks).
 
-## M5 — Research Candidate Selection & Controlled Validation Feasibility
+## M5 — Research Candidate Selection & Controlled Validation Feasibility *(Completed — Integration Blocked)*
 - **Objective:** Evaluate candidate research directions against evidence, mitigations, prerequisites, reproducibility, and uncertainty.
 - **Jailbreak Contribution:** Prevents wasted effort on dead-end paths by gating downstream integration on verified feasibility criteria.
 - **Prerequisites:** M3, M4.
@@ -89,7 +91,7 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 - **Agent Assignment:** ChatGPT (`GPT-6.2/6.3 Astra`, High) + Tech Lead (`Gemini 4 Neon`, High).
 - **Estimated Time:** 1–3 weeks (research-gated).
 
-## M6 — Device-Specific Jailbreak Architecture
+## M6 — Device-Specific Jailbreak Architecture *(Deferred — Blocked by M5 P0 Gates)*
 - **Objective:** Design the target integration architecture around actually established capabilities (privilege model, rootless filesystem access, code-signing compatibility, service management, tweak injection, recovery).
 - **Jailbreak Contribution:** Blueprints how low-level capabilities connect cleanly to user-space bootstrap, services, and Sileo.
 - **Prerequisites:** M3, M5.
@@ -101,7 +103,7 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 - **Agent Assignment:** ChatGPT (`GPT-6.2/6.3 Astra`, High) + Claude (`Opus 5.5`, High) + Tech Lead (`Gemini 4 Neon`, High).
 - **Estimated Time:** 1–2 weeks.
 
-## M7 — System Integration & Bootstrap Architecture
+## M7 — System Integration & Bootstrap Architecture *(Active / Next — Offline)*
 - **Objective:** Design Unix environment integration, filesystem layout, service lifecycle, and dynamic library/tweak dependency boundaries (Procursus + ElleKit model).
 - **Jailbreak Contribution:** Defines the modular user-space contract so bootstrap and Sileo work can progress independently of kernel blockers.
 - **Prerequisites:** M1, M2, M6 (modular research can begin after M1/M2).
