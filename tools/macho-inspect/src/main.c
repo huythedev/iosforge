@@ -14,6 +14,9 @@ static void print_usage(FILE *stream, const char *prog) {
             "  --segments   Show only LC_SEGMENT_64 segments\n"
             "  --dylibs     Show only linked dynamic libraries\n"
             "  --metadata   Show only UUID, build version, and code signature info\n"
+            "               (including a CodeDirectory summary)\n"
+            "  --entitlements  Show only the embedded entitlements XML (up to 64 KiB per blob;\n"
+            "               not shown by default; contents are parsed, never verified)\n"
             "  -h, --help   Show this help message\n"
             "  --           Stop reading options (use for paths that start with '-')\n",
             prog);
@@ -28,7 +31,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    mi_options_t opts = { false, false, false, false };
+    mi_options_t opts = { false, false, false, false, false };
     bool any_filter = false;
     bool options_done = false;
     const char *target_path = NULL;
@@ -53,6 +56,9 @@ int main(int argc, char **argv) {
             any_filter = true;
         } else if (is_option && strcmp(arg, "--metadata") == 0) {
             opts.show_metadata = true;
+            any_filter = true;
+        } else if (is_option && strcmp(arg, "--entitlements") == 0) {
+            opts.show_entitlements = true;
             any_filter = true;
         } else if (is_option) {
             fprintf(stderr, "Error: unknown option '%s'\n\n", arg);

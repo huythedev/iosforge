@@ -16,6 +16,21 @@
 #define MI_MAX_FILE_SIZE (256U * 1024U * 1024U) /* 256 MiB */
 #define MI_MAX_FAT_ARCHES 64U
 #define MI_MAX_FAT_ALIGN 31U /* slice alignment is stored as a power of two */
+#define MI_MAX_SUPERBLOB_COUNT 64U             /* BlobIndex entries per SuperBlob */
+#define MI_MAX_ENTITLEMENTS_PRINT (64U * 1024U) /* bytes of entitlements XML printed per blob */
+
+/* Code signature constants (xnu <kern/cs_blobs.h>); all fields are big-endian on disk. */
+#define MI_CSMAGIC_EMBEDDED_SIGNATURE 0xfade0cc0U
+#define MI_CSMAGIC_CODEDIRECTORY 0xfade0c02U
+#define MI_CSMAGIC_EMBEDDED_ENTITLEMENTS 0xfade7171U
+#define MI_CS_SUPERBLOB_HEADER 12U /* magic, length, count */
+#define MI_CS_BLOBINDEX_SIZE 8U    /* type, offset */
+#define MI_CS_BLOB_HEADER 8U       /* magic, length */
+#define MI_CD_VERSION_SCATTER 0x20100U
+#define MI_CD_VERSION_TEAMID 0x20200U
+#define MI_CD_HEADER_BASE 44U    /* through spare2 */
+#define MI_CD_HEADER_SCATTER 48U /* + scatterOffset */
+#define MI_CD_HEADER_TEAMID 52U  /* + teamOffset */
 
 /* Bit 31 of an arm64e cpusubtype marks a versioned pointer-auth ABI.
  * Older SDK headers do not name it; the value comes from xnu <mach/machine.h>. */
@@ -31,7 +46,8 @@ typedef enum {
     MI_PASS_VALIDATE, /* check everything, print nothing */
     MI_PASS_SEGMENTS,
     MI_PASS_DYLIBS,
-    MI_PASS_METADATA
+    MI_PASS_METADATA,
+    MI_PASS_ENTITLEMENTS
 } mi_pass_t;
 
 /* One 64-bit Mach-O image (a thin file, or one slice of a Fat file). */
@@ -47,6 +63,8 @@ typedef struct {
     size_t segment_count;
     size_t dylib_count;
     size_t metadata_count; /* UUID, build version and code signature lines */
+    size_t codedir_count;
+    size_t entitlements_count;
     bool has_code_signature;
 } mi_image_stats_t;
 
@@ -78,6 +96,7 @@ mi_options_t mi_default_options(void) {
         .show_segments = true,
         .show_dylibs = true,
         .show_metadata = true,
+        .show_entitlements = false,
     };
     return opts;
 }
@@ -126,6 +145,27 @@ static size_t mi_print_escaped(FILE *out, const char *text, size_t max_len) {
         }
     }
     return written;
+}
+
+/*
+ * Prints `len` bytes of entitlements XML. Newline and tab pass through; every
+ * other control, NUL or non-ASCII byte is printed as \xHH. Ends with a newline.
+ */
+static void mi_print_xml_escaped(FILE *out, const uint8_t *data, size_t len) {
+    uint8_t last = '\n';
+    for (size_t i = 0; i < len; ++i) {
+        uint8_t c = data[i];
+        if (c == '\n' || c == '\t' || (c >= 0x20U && c < 0x7FU)) {
+            fputc(c, out);
+            last = c;
+        } else {
+            fprintf(out, "\\x%02x", c);
+            last = 'x';
+        }
+    }
+    if (last != '\n') {
+        fputc('\n', out);
+    }
 }
 
 /* Prints the names of the set bits, UNKNOWN(0x...) for unnamed bits, or NONE. */
@@ -477,7 +517,209 @@ static mi_status_t mi_handle_dylib(const uint8_t *cmd, uint32_t cmd_id, uint32_t
     return MI_OK;
 }
 
-static mi_status_t mi_handle_code_signature(const mi_image_t *img, const uint8_t *cmd, uint32_t cmdsize, FILE *out) {
+/* Reads a big-endian uint32 at `p` (alignment-safe). */
+static uint32_t mi_be32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return OSSwapBigToHostInt32(v);
+}
+
+static const char *mi_cs_hash_name(uint8_t type) {
+    switch (type) {
+        case 1:
+            return "SHA1";
+        case 2:
+            return "SHA256";
+        case 3:
+            return "SHA256_TRUNCATED";
+        case 4:
+            return "SHA384";
+        case 5:
+            return "SHA512";
+        default:
+            return "UNKNOWN";
+    }
+}
+
+static void mi_print_cs_flags(FILE *out, uint32_t flags) {
+    static const mi_flag_name_t table[] = {
+        { 0x00000002U, "ADHOC" },
+        { 0x00000004U, "FORCE_HOST" },
+        { 0x00000100U, "FORCE_HARD" },
+        { 0x00000200U, "FORCE_KILL" },
+        { 0x00000400U, "FORCE_EXPIRATION" },
+        { 0x00000800U, "RESTRICT" },
+        { 0x00001000U, "ENFORCEMENT" },
+        { 0x00002000U, "LIBRARY_VALIDATION" },
+        { 0x00010000U, "RUNTIME" },
+        { 0x00020000U, "LINKER_SIGNED" },
+    };
+    mi_print_flag_names(out, flags, table, sizeof(table) / sizeof(table[0]));
+}
+
+/* Returns a pointer to a NUL-terminated string at `off` inside blob[0, len), or NULL. */
+static const char *mi_blob_string(const uint8_t *blob, size_t len, uint32_t off) {
+    if ((size_t)off >= len || memchr(blob + off, '\0', len - (size_t)off) == NULL) {
+        return NULL;
+    }
+    return (const char *)(blob + off);
+}
+
+/* Validates one CSMAGIC_CODEDIRECTORY blob of `len` bytes and prints a summary if `out` is set. */
+static mi_status_t mi_handle_codedirectory(const uint8_t *cd, size_t len, uint32_t slot, FILE *out) {
+    if (len < MI_CD_HEADER_BASE) {
+        return MI_ERR_MALFORMED;
+    }
+    uint32_t cd_len = mi_be32(cd + 4);
+    uint32_t version = mi_be32(cd + 8);
+    size_t header = MI_CD_HEADER_BASE;
+    if (version >= MI_CD_VERSION_TEAMID) {
+        header = MI_CD_HEADER_TEAMID;
+    } else if (version >= MI_CD_VERSION_SCATTER) {
+        header = MI_CD_HEADER_SCATTER;
+    }
+    /* The header's own length may not exceed the blob, nor be shorter than the fields we read. */
+    if ((size_t)cd_len > len || (size_t)cd_len < header) {
+        return MI_ERR_MALFORMED;
+    }
+
+    uint32_t flags = mi_be32(cd + 12);
+    uint32_t hash_off = mi_be32(cd + 16);
+    uint32_t ident_off = mi_be32(cd + 20);
+    uint32_t n_special = mi_be32(cd + 24);
+    uint32_t n_code = mi_be32(cd + 28);
+    uint8_t hash_size = cd[36];
+    uint8_t hash_type = cd[37];
+    uint8_t page_shift = cd[39]; /* log2 of the page size; 0 means one hash for the whole file */
+
+    const char *ident = mi_blob_string(cd, (size_t)cd_len, ident_off);
+    if (ident == NULL) {
+        return MI_ERR_MALFORMED;
+    }
+    const char *team = NULL;
+    if (version >= MI_CD_VERSION_TEAMID) {
+        uint32_t team_off = mi_be32(cd + 48);
+        if (team_off != 0U) {
+            team = mi_blob_string(cd, (size_t)cd_len, team_off);
+            if (team == NULL) {
+                return MI_ERR_MALFORMED;
+            }
+        }
+    }
+    /* The code-page hash array (slot 0 onward) must fit inside the CodeDirectory. */
+    if (!mi_range_valid((size_t)cd_len, (size_t)hash_off, (size_t)n_code * (size_t)hash_size)) {
+        return MI_ERR_MALFORMED;
+    }
+
+    if (out != NULL) {
+        fprintf(out, "    %s (unverified): version=0x%x, flags=0x%x [",
+                slot == 0U ? "CodeDirectory" : "Alt CodeDirectory", version, flags);
+        mi_print_cs_flags(out, flags);
+        fprintf(out, "]\n      identifier=\"");
+        mi_print_escaped(out, ident, (size_t)cd_len - (size_t)ident_off);
+        fprintf(out, "\", team=");
+        if (team != NULL) {
+            fprintf(out, "\"");
+            mi_print_escaped(out, team, (size_t)cd_len - (size_t)(team - (const char *)cd));
+            fprintf(out, "\"");
+        } else {
+            fprintf(out, "none");
+        }
+        fprintf(out, "\n      hash=%s (type %u, %u bytes), page size=", mi_cs_hash_name(hash_type), hash_type, hash_size);
+        if (page_shift == 0U) {
+            fprintf(out, "none");
+        } else if (page_shift <= 30U) {
+            fprintf(out, "%u bytes", 1U << page_shift);
+        } else {
+            fprintf(out, "2^%u bytes", page_shift);
+        }
+        fprintf(out, ", code slots=%u, special slots=%u\n", n_code, n_special);
+    }
+    return MI_OK;
+}
+
+/*
+ * Validates an embedded-signature SuperBlob of at most `len` bytes. Prints CodeDirectory
+ * summaries to `meta_out`, and entitlements XML to `ent_out` (either may be NULL).
+ * A different magic is not an error: the format is just reported as unrecognized.
+ */
+static mi_status_t mi_handle_superblob(const uint8_t *sb, size_t len, FILE *meta_out, FILE *ent_out, mi_image_stats_t *stats) {
+    if (len < sizeof(uint32_t) || mi_be32(sb) != MI_CSMAGIC_EMBEDDED_SIGNATURE) {
+        if (meta_out != NULL) {
+            fprintf(meta_out, "    SuperBlob: not an embedded signature (unrecognized format)\n");
+        }
+        return MI_OK;
+    }
+    if (len < MI_CS_SUPERBLOB_HEADER) {
+        return MI_ERR_TRUNCATED;
+    }
+    size_t sb_len = mi_be32(sb + 4);
+    uint32_t count = mi_be32(sb + 8);
+    if (sb_len > len) {
+        return MI_ERR_TRUNCATED; /* declares more bytes than LC_CODE_SIGNATURE provides */
+    }
+    if (count > MI_MAX_SUPERBLOB_COUNT) {
+        return MI_ERR_MALFORMED;
+    }
+    size_t index_end = MI_CS_SUPERBLOB_HEADER + (size_t)count * MI_CS_BLOBINDEX_SIZE;
+    if (sb_len < index_end) {
+        return MI_ERR_MALFORMED;
+    }
+
+    if (meta_out != NULL) {
+        fprintf(meta_out, "    SuperBlob: %u blob(s), length=%zu (unverified)\n", count, sb_len);
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t *entry = sb + MI_CS_SUPERBLOB_HEADER + (size_t)i * MI_CS_BLOBINDEX_SIZE;
+        uint32_t slot = mi_be32(entry);
+        size_t off = mi_be32(entry + 4);
+
+        /* A blob starts after the index and must hold at least its own 8-byte header. */
+        if (off < index_end || !mi_range_valid(sb_len, off, MI_CS_BLOB_HEADER)) {
+            return MI_ERR_MALFORMED;
+        }
+        const uint8_t *blob = sb + off;
+        uint32_t magic = mi_be32(blob);
+        size_t blob_len = mi_be32(blob + 4);
+        if (blob_len < MI_CS_BLOB_HEADER || !mi_range_valid(sb_len, off, blob_len)) {
+            return MI_ERR_MALFORMED;
+        }
+
+        if (magic == MI_CSMAGIC_CODEDIRECTORY) {
+            mi_status_t status = mi_handle_codedirectory(blob, blob_len, slot, meta_out);
+            if (status != MI_OK) {
+                return status;
+            }
+            if (stats != NULL) {
+                stats->codedir_count += 1U;
+            }
+        } else if (magic == MI_CSMAGIC_EMBEDDED_ENTITLEMENTS) {
+            size_t xml_len = blob_len - MI_CS_BLOB_HEADER;
+            if (stats != NULL) {
+                stats->entitlements_count += 1U;
+            }
+            if (meta_out != NULL) {
+                fprintf(meta_out, "    Entitlements (unverified): present, %zu bytes (use --entitlements to print)\n", xml_len);
+            }
+            if (ent_out != NULL) {
+                size_t shown = (xml_len > MI_MAX_ENTITLEMENTS_PRINT) ? MI_MAX_ENTITLEMENTS_PRINT : xml_len;
+                fprintf(ent_out, "  Entitlements XML (unverified, %zu bytes):\n", xml_len);
+                mi_print_xml_escaped(ent_out, blob + MI_CS_BLOB_HEADER, shown);
+                if (shown < xml_len) {
+                    fprintf(ent_out, "  ... truncated: showed first %zu of %zu bytes\n", shown, xml_len);
+                }
+            }
+        }
+    }
+    return MI_OK;
+}
+
+static mi_status_t mi_handle_code_signature(const mi_image_t *img,
+                                            const uint8_t *cmd,
+                                            uint32_t cmdsize,
+                                            FILE *meta_out,
+                                            FILE *ent_out,
+                                            mi_image_stats_t *stats) {
     if ((size_t)cmdsize < sizeof(struct linkedit_data_command)) {
         return MI_ERR_MALFORMED;
     }
@@ -490,13 +732,13 @@ static mi_status_t mi_handle_code_signature(const mi_image_t *img, const uint8_t
         return MI_ERR_MALFORMED;
     }
 
-    if (out != NULL) {
-        /* We only check that the blob exists; we do not verify the signature. */
-        fprintf(out, "  Code Signature: present (unverified, offset=0x%x, size=%u bytes)\n",
+    if (meta_out != NULL) {
+        /* We only parse the blob structure; we do not verify any signature or hash. */
+        fprintf(meta_out, "  Code Signature: present (unverified, offset=0x%x, size=%u bytes)\n",
                 sig.dataoff,
                 sig.datasize);
     }
-    return MI_OK;
+    return mi_handle_superblob(img->data + sig.dataoff, (size_t)sig.datasize, meta_out, ent_out, stats);
 }
 
 static mi_status_t mi_handle_build_version(const uint8_t *cmd, uint32_t cmdsize, FILE *out) {
@@ -553,6 +795,7 @@ static mi_status_t mi_walk_load_commands(const mi_image_t *img, mi_pass_t pass, 
     FILE *seg_out = (pass == MI_PASS_SEGMENTS) ? out : NULL;
     FILE *dylib_out = (pass == MI_PASS_DYLIBS) ? out : NULL;
     FILE *meta_out = (pass == MI_PASS_METADATA) ? out : NULL;
+    FILE *ent_out = (pass == MI_PASS_ENTITLEMENTS) ? out : NULL;
 
     size_t cmd_offset = sizeof(struct mach_header_64);
     for (uint32_t i = 0; i < img->hdr.ncmds; ++i) {
@@ -591,7 +834,7 @@ static mi_status_t mi_walk_load_commands(const mi_image_t *img, mi_pass_t pass, 
                 break;
 
             case LC_CODE_SIGNATURE:
-                status = mi_handle_code_signature(img, cmd, lc.cmdsize, meta_out);
+                status = mi_handle_code_signature(img, cmd, lc.cmdsize, meta_out, ent_out, stats);
                 counter = (stats != NULL) ? &stats->metadata_count : NULL;
                 if (stats != NULL) {
                     stats->has_code_signature = true;
@@ -687,12 +930,22 @@ static void mi_print_image(FILE *out, const mi_image_t *img, const mi_image_stat
         fprintf(out, "Metadata:\n");
         (void)mi_walk_load_commands(img, MI_PASS_METADATA, out, NULL);
     }
+    if (opts->show_entitlements) {
+        if (stats->entitlements_count > 0U) {
+            fprintf(out, "Entitlements:\n");
+            (void)mi_walk_load_commands(img, MI_PASS_ENTITLEMENTS, out, NULL);
+        } else {
+            fprintf(out, "Entitlements: none (no embedded entitlements blob)\n");
+        }
+    }
 }
 
 static void mi_add_to_summary(mi_summary_t *total, const mi_image_stats_t *stats) {
     total->slice_count += 1U;
     total->segment_count += stats->segment_count;
     total->dylib_count += stats->dylib_count;
+    total->codedirectory_count += stats->codedir_count;
+    total->entitlements_count += stats->entitlements_count;
     if (stats->has_code_signature) {
         total->signed_slice_count += 1U;
     }

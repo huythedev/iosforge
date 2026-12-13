@@ -22,6 +22,7 @@ typedef struct {
     bool show_segments;
     bool show_dylibs;
     bool show_metadata;
+    bool show_entitlements; /* prints the full entitlements XML; off by default (can be large) */
 } mi_options_t;
 
 typedef struct {
@@ -29,10 +30,12 @@ typedef struct {
     size_t signed_slice_count; /* inspected slices that have LC_CODE_SIGNATURE */
     size_t segment_count;      /* LC_SEGMENT_64 commands, all slices */
     size_t dylib_count;        /* LC_*_DYLIB commands (including LC_ID_DYLIB), all slices */
+    size_t codedirectory_count;  /* CodeDirectory blobs (primary and alternate), all slices */
+    size_t entitlements_count;   /* embedded entitlements XML blobs, all slices */
     bool has_code_signature;   /* true only if EVERY inspected slice is signed */
 } mi_summary_t;
 
-/* Returns default options with all sections enabled. */
+/* Returns default options: every section except the (large) entitlements dump. */
 mi_options_t mi_default_options(void);
 
 /* Returns a human-readable message for a status code. */
@@ -50,6 +53,16 @@ mi_status_t mi_inspect_buffer(const uint8_t *buf,
                               const mi_options_t *opts,
                               FILE *out,
                               mi_summary_t *summary);
+
+/*
+ * Code signatures: when LC_CODE_SIGNATURE holds an embedded SuperBlob
+ * (magic 0xfade0cc0, big-endian), its CodeDirectory (identifier, team ID,
+ * flags, hash type, page size) is listed under Metadata and its entitlements
+ * XML is printed with show_entitlements. The contents are only parsed, never
+ * verified. A SuperBlob that is truncated or points outside itself makes the
+ * whole inspection fail with MI_ERR_TRUNCATED or MI_ERR_MALFORMED; a signature
+ * with a different magic is reported as an unrecognized format and still MI_OK.
+ */
 
 /*
  * Reads a regular file from disk (at most 256 MiB) and inspects it.

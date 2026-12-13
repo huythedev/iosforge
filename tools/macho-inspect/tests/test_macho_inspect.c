@@ -279,14 +279,14 @@ static void test_output_filters(void) {
     macho_spec_t spec = default_spec();
     build_macho64(buf, &spec);
 
-    mi_options_t only_dylibs = { false, false, true, false };
+    mi_options_t only_dylibs = { false, false, true, false, false };
     EXPECT_EQ(inspect_capture(buf, sizeof(buf), &only_dylibs, NULL), MI_OK, "filter: inspect ok");
     EXPECT_CONTAINS("Linked Dylibs:", "filter --dylibs shows dylibs");
     EXPECT_NOT_CONTAINS("Header:", "filter --dylibs hides header");
     EXPECT_NOT_CONTAINS("Segments:", "filter --dylibs hides segments");
     EXPECT_NOT_CONTAINS("Metadata:", "filter --dylibs hides metadata");
 
-    mi_options_t only_meta = { false, false, false, true };
+    mi_options_t only_meta = { false, false, false, true, false };
     EXPECT_EQ(inspect_capture(buf, sizeof(buf), &only_meta, NULL), MI_OK, "filter: metadata ok");
     EXPECT_CONTAINS("Code Signature:", "filter --metadata shows code signature");
     EXPECT_NOT_CONTAINS("Linked Dylibs:", "filter --metadata hides dylibs");
@@ -753,6 +753,321 @@ static void test_real_system_binary(void) {
     EXPECT_EQ(summary.has_code_signature, true, "/usr/bin/true has code signature");
 }
 
+/* ---------- Code signature (SuperBlob) tests ---------- */
+
+static void put_be32(uint8_t *dst, uint32_t value) {
+    uint32_t be = OSSwapHostToBigInt32(value);
+    memcpy(dst, &be, sizeof(be));
+}
+
+typedef struct {
+    uint32_t version; /* CodeDirectory version */
+    const char *ident;
+    const char *team; /* only written for version >= 0x20200 */
+    const uint8_t *xml; /* NULL: no entitlements blob */
+    size_t xml_len;
+} sig_spec_t;
+
+#define SB_INDEX_END_2 28U /* 12-byte header + two 8-byte BlobIndex entries */
+#define SB_CD_OFFSET SB_INDEX_END_2
+
+/* Builds [SuperBlob | CodeDirectory | optional Entitlements] with big-endian fields. Returns its length. */
+static size_t build_superblob(uint8_t *out, const sig_spec_t *spec) {
+    uint32_t count = (spec->xml != NULL) ? 2U : 1U;
+    size_t index_end = 12U + (size_t)count * 8U;
+    size_t header = (spec->version >= 0x20200U) ? 52U : (spec->version >= 0x20100U) ? 48U : 44U;
+    size_t ident_len = strlen(spec->ident) + 1U;
+    size_t team_len = (spec->version >= 0x20200U && spec->team != NULL) ? strlen(spec->team) + 1U : 0U;
+    size_t cd_len = header + ident_len + team_len + 64U; /* 2 SHA-256 page hashes */
+
+    uint8_t *cd = out + index_end;
+    memset(out, 0, index_end + cd_len);
+    put_be32(cd + 0, 0xfade0c02U);
+    put_be32(cd + 4, (uint32_t)cd_len);
+    put_be32(cd + 8, spec->version);
+    put_be32(cd + 12, 0x20002U); /* ADHOC | LINKER_SIGNED */
+    put_be32(cd + 16, (uint32_t)(header + ident_len + team_len)); /* hashOffset */
+    put_be32(cd + 20, (uint32_t)header);                           /* identOffset */
+    put_be32(cd + 28, 2U);                                         /* nCodeSlots */
+    put_be32(cd + 32, 0x2000U);                                    /* codeLimit */
+    cd[36] = 32U;                                                  /* hashSize */
+    cd[37] = 2U;                                                   /* SHA256 */
+    cd[39] = 12U;                                                  /* 4096-byte pages */
+    memcpy(cd + header, spec->ident, ident_len);
+    if (team_len > 0U) {
+        put_be32(cd + 48, (uint32_t)(header + ident_len));
+        memcpy(cd + header + ident_len, spec->team, team_len);
+    }
+
+    size_t total = index_end + cd_len;
+    put_be32(out + 12, 0U);                   /* slot: CodeDirectory */
+    put_be32(out + 16, (uint32_t)index_end);
+    if (spec->xml != NULL) {
+        put_be32(out + 20, 5U);               /* slot: entitlements */
+        put_be32(out + 24, (uint32_t)total);
+        put_be32(out + total, 0xfade7171U);
+        put_be32(out + total + 4, (uint32_t)(8U + spec->xml_len));
+        memcpy(out + total + 8, spec->xml, spec->xml_len);
+        total += 8U + spec->xml_len;
+    }
+    put_be32(out + 0, 0xfade0cc0U);
+    put_be32(out + 4, (uint32_t)total);
+    put_be32(out + 8, count);
+    return total;
+}
+
+/* Builds a valid Mach-O whose LC_CODE_SIGNATURE points at `sb` placed right after the 1024-byte fixture. */
+static size_t build_signed_macho(uint8_t *buf, const uint8_t *sb, size_t sb_len) {
+    macho_spec_t spec = default_spec();
+    memset(buf, 0, FIXTURE_SIZE + sb_len);
+    build_macho64(buf, &spec);
+    struct linkedit_data_command sig;
+    size_t sig_off = sizeof(struct mach_header_64) + sizeof(struct segment_command_64);
+    memcpy(&sig, buf + sig_off, sizeof(sig));
+    sig.dataoff = FIXTURE_SIZE;
+    sig.datasize = (uint32_t)sb_len;
+    memcpy(buf + sig_off, &sig, sizeof(sig));
+    memcpy(buf + FIXTURE_SIZE, sb, sb_len);
+    return FIXTURE_SIZE + sb_len;
+}
+
+static const uint8_t k_xml[] =
+    "<?xml version=\"1.0\"?>\n<plist version=\"1.0\"><dict>\n\t<key>get-task-allow</key><true/>\n</dict></plist>\n";
+
+static void test_superblob_valid(void) {
+    uint8_t sb[512], buf[2048];
+    sig_spec_t spec = { 0x20400U, "com.example.test", "TEAM123456", k_xml, sizeof(k_xml) - 1U };
+    size_t sb_len = build_superblob(sb, &spec);
+    size_t len = build_signed_macho(buf, sb, sb_len);
+
+    mi_summary_t summary;
+    mi_options_t def = mi_default_options();
+    EXPECT_EQ(inspect_capture(buf, len, &def, &summary), MI_OK, "superblob: valid inspects ok");
+    EXPECT_EQ(summary.codedirectory_count, 1, "superblob: one CodeDirectory counted");
+    EXPECT_EQ(summary.entitlements_count, 1, "superblob: one entitlements blob counted");
+    EXPECT_CONTAINS("CodeDirectory (unverified): version=0x20400", "superblob: CodeDirectory summary printed");
+    EXPECT_CONTAINS("flags=0x20002 [ADHOC LINKER_SIGNED]", "superblob: flags named");
+    EXPECT_CONTAINS("identifier=\"com.example.test\"", "superblob: identifier printed");
+    EXPECT_CONTAINS("team=\"TEAM123456\"", "superblob: team ID printed");
+    EXPECT_CONTAINS("hash=SHA256 (type 2, 32 bytes), page size=4096 bytes", "superblob: hash type and page size");
+    EXPECT_CONTAINS("code slots=2", "superblob: code slot count");
+    EXPECT_CONTAINS("Entitlements (unverified): present", "superblob: entitlements noted in metadata");
+    EXPECT_NOT_CONTAINS("<plist", "superblob: default output omits entitlements XML");
+    EXPECT_NOT_CONTAINS("Entitlements:\n", "superblob: default output has no Entitlements section");
+
+    mi_options_t only_ent = { false, false, false, false, true };
+    EXPECT_EQ(inspect_capture(buf, len, &only_ent, NULL), MI_OK, "superblob: --entitlements ok");
+    EXPECT_CONTAINS("Entitlements:\n", "superblob: Entitlements section header");
+    EXPECT_CONTAINS("<key>get-task-allow</key><true/>", "superblob: entitlements XML printed");
+    EXPECT_CONTAINS("\n\t<key>", "superblob: newline and tab kept in XML");
+    EXPECT_NOT_CONTAINS("CodeDirectory", "superblob: --entitlements hides metadata");
+}
+
+static void test_superblob_old_version_no_team(void) {
+    uint8_t sb[512], buf[2048];
+    sig_spec_t spec = { 0x20100U, "old.id", "IGNORED", NULL, 0U };
+    size_t sb_len = build_superblob(sb, &spec);
+    size_t len = build_signed_macho(buf, sb, sb_len);
+
+    mi_summary_t summary;
+    EXPECT_EQ(inspect_capture(buf, len, NULL, &summary), MI_OK, "superblob: version 0x20100 ok");
+    EXPECT_CONTAINS("identifier=\"old.id\", team=none", "superblob: no team before version 0x20200");
+    EXPECT_EQ(summary.entitlements_count, 0, "superblob: no entitlements counted");
+
+    mi_options_t only_ent = { false, false, false, false, true };
+    EXPECT_EQ(inspect_capture(buf, len, &only_ent, NULL), MI_OK, "superblob: --entitlements without blob ok");
+    EXPECT_CONTAINS("Entitlements: none", "superblob: reports missing entitlements");
+}
+
+static void test_superblob_unrecognized_magic(void) {
+    uint8_t buf[FIXTURE_SIZE];
+    macho_spec_t spec = default_spec();
+    build_macho64(buf, &spec); /* signature blob is 64 zero bytes */
+    EXPECT_EQ(inspect_capture(buf, sizeof(buf), NULL, NULL), MI_OK, "superblob: unknown magic is not an error");
+    EXPECT_CONTAINS("unrecognized format", "superblob: unknown magic reported");
+}
+
+static void test_superblob_truncated(void) {
+    uint8_t sb[512], buf[2048];
+    sig_spec_t spec = { 0x20400U, "com.example.test", "TEAM123456", k_xml, sizeof(k_xml) - 1U };
+    size_t sb_len = build_superblob(sb, &spec);
+    size_t len;
+
+    /* LC_CODE_SIGNATURE covers fewer bytes than the SuperBlob claims. */
+    len = build_signed_macho(buf, sb, sb_len - 10U);
+    EXPECT_EQ(mi_inspect_buffer(buf, len, NULL, NULL, NULL), MI_ERR_TRUNCATED, "superblob: length beyond signature range");
+
+    /* Magic present but not even a full SuperBlob header. */
+    len = build_signed_macho(buf, sb, 8U);
+    EXPECT_EQ(mi_inspect_buffer(buf, len, NULL, NULL, NULL), MI_ERR_TRUNCATED, "superblob: shorter than header");
+
+    /* The same failure prints nothing. */
+    mi_options_t all = mi_default_options();
+    all.show_entitlements = true;
+    EXPECT_EQ(inspect_capture(buf, len, &all, NULL), MI_ERR_TRUNCATED, "superblob: truncated again");
+    EXPECT_EQ(strlen(g_text), 0, "superblob: truncated prints nothing");
+}
+
+static void test_superblob_bad_offsets(void) {
+    uint8_t sb[512], buf[2048];
+    sig_spec_t spec = { 0x20400U, "com.example.test", "TEAM123456", k_xml, sizeof(k_xml) - 1U };
+    size_t sb_len = build_superblob(sb, &spec);
+    size_t len;
+
+    put_be32(sb + 16, 0x1000000U); /* CodeDirectory offset far outside */
+    len = build_signed_macho(buf, sb, sb_len);
+    EXPECT_EQ(mi_inspect_buffer(buf, len, NULL, NULL, NULL), MI_ERR_MALFORMED, "superblob: blob offset out of range");
+
+    put_be32(sb + 16, 0xFFFFFFFCU); /* offset + header would overflow 32 bits */
+    len = build_signed_macho(buf, sb, sb_len);
+    EXPECT_EQ(mi_inspect_buffer(buf, len, NULL, NULL, NULL), MI_ERR_MALFORMED, "superblob: blob offset near 2^32");
+
+    put_be32(sb + 16, 4U); /* points into the SuperBlob header/index */
+    len = build_signed_macho(buf, sb, sb_len);
+    EXPECT_EQ(mi_inspect_buffer(buf, len, NULL, NULL, NULL), MI_ERR_MALFORMED, "superblob: blob offset inside index");
+
+    sb_len = build_superblob(sb, &spec);
+    put_be32(sb + SB_CD_OFFSET + 4, 0xFFFFFFFFU); /* CodeDirectory length */
+    len = build_signed_macho(buf, sb, sb_len);
+    EXPECT_EQ(mi_inspect_buffer(buf, len, NULL, NULL, NULL), MI_ERR_MALFORMED, "superblob: blob length out of range");
+
+    sb_len = build_superblob(sb, &spec);
+    put_be32(sb + SB_CD_OFFSET + 4, 4U); /* shorter than the 8-byte blob header */
+    len = build_signed_macho(buf, sb, sb_len);
+    EXPECT_EQ(mi_inspect_buffer(buf, len, NULL, NULL, NULL), MI_ERR_MALFORMED, "superblob: blob length below header size");
+
+    sb_len = build_superblob(sb, &spec);
+    put_be32(sb + 4, 20U); /* SuperBlob length too small for its own index */
+    len = build_signed_macho(buf, sb, sb_len);
+    EXPECT_EQ(mi_inspect_buffer(buf, len, NULL, NULL, NULL), MI_ERR_MALFORMED, "superblob: length smaller than index");
+}
+
+static void test_superblob_oversized_count(void) {
+    uint8_t sb[512], buf[2048];
+    sig_spec_t spec = { 0x20400U, "com.example.test", "TEAM123456", k_xml, sizeof(k_xml) - 1U };
+    size_t sb_len = build_superblob(sb, &spec);
+
+    put_be32(sb + 8, 65U); /* one past the cap of 64 */
+    size_t len = build_signed_macho(buf, sb, sb_len);
+    EXPECT_EQ(mi_inspect_buffer(buf, len, NULL, NULL, NULL), MI_ERR_MALFORMED, "superblob: count 65 rejected");
+
+    put_be32(sb + 8, 0xFFFFFFFFU); /* count * 8 must not overflow */
+    len = build_signed_macho(buf, sb, sb_len);
+    EXPECT_EQ(mi_inspect_buffer(buf, len, NULL, NULL, NULL), MI_ERR_MALFORMED, "superblob: count 0xFFFFFFFF rejected");
+
+    put_be32(sb + 8, 64U); /* within the cap, but the index does not fit in the blob */
+    len = build_signed_macho(buf, sb, sb_len);
+    EXPECT_EQ(mi_inspect_buffer(buf, len, NULL, NULL, NULL), MI_ERR_MALFORMED, "superblob: count 64 larger than blob");
+}
+
+static void test_codedirectory_bad_fields(void) {
+    uint8_t sb[512], buf[2048];
+    sig_spec_t spec = { 0x20400U, "com.example.test", "TEAM123456", NULL, 0U };
+    size_t sb_len = build_superblob(sb, &spec);
+    size_t len;
+    const size_t cd = SB_INDEX_END_2 - 8U; /* one index entry only: CodeDirectory at 20 */
+
+    put_be32(sb + cd + 20, 0xFFFFU); /* identOffset outside CodeDirectory */
+    len = build_signed_macho(buf, sb, sb_len);
+    EXPECT_EQ(mi_inspect_buffer(buf, len, NULL, NULL, NULL), MI_ERR_MALFORMED, "codedir: identOffset out of range");
+
+    sb_len = build_superblob(sb, &spec);
+    put_be32(sb + cd + 48, 0xFFFFU); /* teamOffset outside CodeDirectory */
+    len = build_signed_macho(buf, sb, sb_len);
+    EXPECT_EQ(mi_inspect_buffer(buf, len, NULL, NULL, NULL), MI_ERR_MALFORMED, "codedir: teamOffset out of range");
+
+    sb_len = build_superblob(sb, &spec);
+    put_be32(sb + cd + 28, 0x7FFFFFFFU); /* nCodeSlots * hashSize overflows the CodeDirectory */
+    len = build_signed_macho(buf, sb, sb_len);
+    EXPECT_EQ(mi_inspect_buffer(buf, len, NULL, NULL, NULL), MI_ERR_MALFORMED, "codedir: hash array out of range");
+
+    sb_len = build_superblob(sb, &spec);
+    put_be32(sb + cd + 4, 40U); /* declared length shorter than the fixed header */
+    len = build_signed_macho(buf, sb, sb_len);
+    EXPECT_EQ(mi_inspect_buffer(buf, len, NULL, NULL, NULL), MI_ERR_MALFORMED, "codedir: length below header size");
+
+    sb_len = build_superblob(sb, &spec);
+    memset(sb + cd + 52U, 'X', sb_len - cd - 52U); /* no NUL left anywhere after the header */
+    len = build_signed_macho(buf, sb, sb_len);
+    EXPECT_EQ(mi_inspect_buffer(buf, len, NULL, NULL, NULL), MI_ERR_MALFORMED, "codedir: unterminated strings rejected");
+}
+
+static void test_entitlements_sanitized_and_capped(void) {
+    uint8_t sb[512], buf[2048];
+    static const uint8_t evil[] = "<k>\x1b[31mred\x1b[0m\r\x01\xc3\xa9</k>\n";
+    sig_spec_t spec = { 0x20400U, "x", "T", evil, sizeof(evil) - 1U };
+    size_t sb_len = build_superblob(sb, &spec);
+    size_t len = build_signed_macho(buf, sb, sb_len);
+
+    mi_options_t only_ent = { false, false, false, false, true };
+    EXPECT_EQ(inspect_capture(buf, len, &only_ent, NULL), MI_OK, "entitlements: control bytes inspect ok");
+    EXPECT_NOT_CONTAINS("\x1b", "entitlements: ESC byte never printed");
+    EXPECT_NOT_CONTAINS("\r", "entitlements: CR escaped");
+    EXPECT_CONTAINS("<k>\\x1b[31mred\\x1b[0m\\x0d\\x01\\xc3\\xa9</k>\n", "entitlements: control and non-ASCII bytes escaped");
+
+    /* A 70000-byte payload is cut at 64 KiB with a note. */
+    size_t big_len = 70000U;
+    uint8_t *xml = (uint8_t *)malloc(big_len);
+    uint8_t *big_sb = (uint8_t *)malloc(big_len + 512U);
+    uint8_t *big = (uint8_t *)malloc(FIXTURE_SIZE + big_len + 512U);
+    if (xml == NULL || big_sb == NULL || big == NULL) {
+        fprintf(stderr, "FAIL: malloc failed\n");
+        g_failed++;
+        free(xml);
+        free(big_sb);
+        free(big);
+        return;
+    }
+    memset(xml, 'A', big_len);
+    spec.xml = xml;
+    spec.xml_len = big_len;
+    sb_len = build_superblob(big_sb, &spec);
+    len = build_signed_macho(big, big_sb, sb_len);
+
+    FILE *fp = tmpfile();
+    EXPECT_TRUE(fp != NULL, "entitlements: tmpfile for large output");
+    if (fp != NULL) {
+        EXPECT_EQ(mi_inspect_buffer(big, len, &only_ent, fp, NULL), MI_OK, "entitlements: oversized payload ok");
+        long size = ftell(fp);
+        EXPECT_TRUE(size > 65536L && size < 66200L, "entitlements: output capped near 64 KiB");
+        char tail[128];
+        fseek(fp, -(long)(sizeof(tail) - 1U), SEEK_END);
+        size_t n = fread(tail, 1U, sizeof(tail) - 1U, fp);
+        tail[n] = '\0';
+        EXPECT_TRUE(strstr(tail, "truncated: showed first 65536 of 70000 bytes") != NULL, "entitlements: truncation note");
+        fclose(fp);
+    }
+    free(xml);
+    free(big_sb);
+    free(big);
+}
+
+/* Like inspect_capture(), but for a file on disk. */
+static mi_status_t inspect_file_capture(const char *path, const mi_options_t *opts, mi_summary_t *summary) {
+    g_text[0] = '\0';
+    FILE *fp = tmpfile();
+    if (fp == NULL) {
+        g_failed++;
+        return MI_ERR_IO;
+    }
+    mi_status_t st = mi_inspect_file(path, opts, fp, summary);
+    rewind(fp);
+    size_t n = fread(g_text, 1U, sizeof(g_text) - 1U, fp);
+    g_text[n] = '\0';
+    fclose(fp);
+    return st;
+}
+
+static void test_real_system_codedirectory(void) {
+    mi_summary_t summary;
+    mi_options_t meta = { false, false, false, true, false };
+    EXPECT_EQ(inspect_file_capture("/usr/bin/true", &meta, &summary), MI_OK, "real: /usr/bin/true metadata ok");
+    EXPECT_TRUE(summary.codedirectory_count >= 1U, "real: /usr/bin/true has a CodeDirectory");
+    EXPECT_CONTAINS("CodeDirectory (unverified): version=0x", "real: CodeDirectory summary printed");
+    EXPECT_CONTAINS("identifier=\"", "real: identifier printed");
+    EXPECT_CONTAINS("hash=SHA", "real: hash type printed");
+}
+
 int main(void) {
     test_truncated_and_invalid();
     test_valid_synthetic_macho64();
@@ -776,6 +1091,14 @@ int main(void) {
     test_segment_filesize_bounds();
     test_malformed_ntools_overflow();
     test_malformed_code_signature();
+    test_superblob_valid();
+    test_superblob_old_version_no_team();
+    test_superblob_unrecognized_magic();
+    test_superblob_truncated();
+    test_superblob_bad_offsets();
+    test_superblob_oversized_count();
+    test_codedirectory_bad_fields();
+    test_entitlements_sanitized_and_capped();
     test_error_writes_nothing();
 
     test_fat_multi_slice();
@@ -787,6 +1110,7 @@ int main(void) {
 
     test_files();
     test_real_system_binary();
+    test_real_system_codedirectory();
 
     printf("Unit tests complete: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;
