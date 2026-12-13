@@ -17,6 +17,11 @@ iosforge/
 │   └── decisions/
 │       └── 0001-project-scope.md
 ├── tools/
+│   ├── deb-inspect/           # C11 read-only Debian .deb archive & control validator
+│   │   ├── Makefile
+│   │   ├── README.md
+│   │   ├── src/               # deb_parser.h, deb_parser.c, main.c
+│   │   └── tests/             # test_deb_inspect.c (174 unit tests, ASan/UBSan)
 │   └── macho-inspect/         # C11 read-only Mach-O / Universal (Fat) CLI inspector
 │       ├── Makefile
 │       ├── README.md
@@ -41,6 +46,10 @@ iosforge/
 ### Governance & Documentation Layer (iOSForge Foundation)
 - Defines project scope, beginner-friendly learning practices, multi-agent coordination (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`), Git hygiene (`CONTRIBUTING.md`), and security boundaries (`SECURITY.md`).
 - Maintains lightweight Architecture Decision Records under `docs/decisions/`.
+
+### `tools/deb-inspect` (Debian `.deb` Archive & Control Validator CLI)
+- Zero-dependency C11 read-only validator for Debian `.deb` (`ar` container, `debian-binary`, `control.tar*`, `data.tar*`), uncompressed USTAR `control.tar` path-traversal checks, and Debian `control` metadata parsing.
+- Two-pass validation-before-output architecture with `O_NONBLOCK` file opening, 64 MiB cap, terminal escape sanitization, and 174 ASan/UBSan unit tests.
 
 ### `tools/macho-inspect` (Mach-O Binary Inspector CLI)
 - Zero-dependency C11 read-only parser and CLI for 64-bit Mach-O, Universal (Fat/Fat64), and `LC_CODE_SIGNATURE` SuperBlob (CodeDirectory + Entitlements XML via `--entitlements`).

@@ -16,6 +16,8 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 - [x] **M3 XNU, ARM64e & Platform Security Architecture:** Documented XNU layers, ARM64e/PAC/FPAC, SPTM/TXM vs PPL, AMFI, SSV, and open-source divergence in `docs/research/m3-xnu-security-arch.md`.
 - [x] **M4 Kernel Vulnerability Intelligence & Compatibility Matrix:** Cataloged iOS 27.0.1–27.2.1 public advisories, researcher disclosures, and `T8130`/`24A437` compatibility gaps in `docs/research/m4-vuln-compatibility-matrix.md`.
 - [x] **M5 Feasibility & Blocker Assessment:** Completed Go/No-Go evaluation in `docs/research/m5-feasibility-assessment.md` (**NO-GO** for on-device integration due to P0 blockers + unsigned firmware; **GO** for modular offline M7–M9 engineering).
+- [x] **M7 Offline Bootstrap Architecture:** Documented Procursus rootless `/var/jb` layout, core `base→dpkg→apt→sileo` dependency graph, and APT/dpkg metadata contract in `docs/research/m7-bootstrap-arch.md`.
+- [x] **M8 Offline Tooling (`tools/deb-inspect/`):** Built zero-dependency C11 read-only `.deb` archive & `control` metadata validator CLI passing **174/174** macOS ASan/UBSan tests.
 
 ---
 
@@ -103,7 +105,7 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 - **Agent Assignment:** ChatGPT (`GPT-6.2/6.3 Astra`, High) + Claude (`Opus 5.5`, High) + Tech Lead (`Gemini 4 Neon`, High).
 - **Estimated Time:** 1–2 weeks.
 
-## M7 — System Integration & Bootstrap Architecture *(Active / Next — Offline)*
+## M7 — System Integration & Bootstrap Architecture *(Completed — Offline Spec)*
 - **Objective:** Design Unix environment integration, filesystem layout, service lifecycle, and dynamic library/tweak dependency boundaries (Procursus + ElleKit model).
 - **Jailbreak Contribution:** Defines the modular user-space contract so bootstrap and Sileo work can progress independently of kernel blockers.
 - **Prerequisites:** M1, M2, M6 (modular research can begin after M1/M2).
@@ -115,7 +117,7 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 - **Agent Assignment:** ChatGPT (`GPT-6.2 Sol`, Medium) + Gemini (`Gemini 4 Neon`, Medium).
 - **Estimated Time:** 1–2 weeks.
 
-## M8 — Bootstrap Integration
+## M8 — Bootstrap Integration *(Offline `.deb` Validator Done; Dependency Resolver Next)*
 - **Objective:** Assemble and verify modular Unix bootstrap components (`dpkg`, APT, core Unix utilities, repository configs) aligned with M7.
 - **Jailbreak Contribution:** Delivers the core Unix and package-management foundation required before Sileo can manage packages.
 - **Prerequisites:** M7 (and M6 for on-device integration).
