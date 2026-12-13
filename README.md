@@ -1,130 +1,48 @@
-# hotd0g
+# iOSForge
 
-## TLDR
+**iOSForge** (`huythedev/iosforge`) is a jailbreak research and development project targeting the project owner's device:
 
-Hotd0g is a sandbox escape for iOS 15.0 to 27.3 (RC). (Note: as of writing, Hotd0g is a 0 day. This section will be updated once it is finally fixed.)
+- **Device:** iPhone 15 Pro Max (`iPhone16,2`)
+- **SoC:** Apple A17 Pro (ARM64e)
+- **OS:** iOS 27.0 — Expected build: `24A437` (**UNVERIFIED** until confirmed)
 
-Hotd0g can read and write the following roots and anything mobile owned under them (excluding Keychain, TCC and live Health):
+## Objective
 
-- `/private/var/mobile/Containers`
-- `/private/var/mobile/Media`
-- `/private/var/mobile/Library`
+The long-term objective of **iOSForge** is to research, design, integrate, and validate a working, device-specific **jailbreak environment with Sileo** for `iPhone16,2` / A17 Pro / iOS 27.0, aiming toward:
 
-`siriactionsd` coordinates running and syncing of shortcuts created in the Shortcuts application, among other Shortcuts-related auxiliary tasks. It runs as `mobile` but has a bunch of sandbox exceptions and exposes an XPC interface. It looked interesting enough so I decided to spend some of my time and tokens on it.
+1. Validated system-level privilege capabilities and compatible platform security handling
+2. Functional Unix bootstrap (Procursus / `dpkg` / APT) and system service management
+3. Dynamic library and tweak integration (e.g., ElleKit compatibility)
+4. Sileo package manager integration, stability, and recovery support
 
-In the following I'll describe what I found while exploring VoiceShortcuts and how I managed to chain it with another bug in `PhotosFileProvider` to largely improve its impact.
+Work is organized around 7 research & engineering workstreams: **Target Intelligence**, **Existing Research & Components**, **Kernel & Platform Architecture**, **Vulnerability Intelligence**, **Kernel Research Feasibility**, **Jailbreak Architecture**, and **Bootstrap & Sileo**. Individual tasks are evaluated on technical evidence and applicable safety requirements without assuming required components already exist.
 
-## Background
+## Current Status
 
-As you should know processes can mint a sandbox extension which it then consumes to access one specific path/file that's not available otherwise. One of the ways you can actually get one of these extensions is by resolving a bookmark. You give iOS a bookmark, it figures out what it points to and returns a URL with the sandbox extension.
+- **Foundation & Multi-Agent Governance:** `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` (with Token-Saving Policy), `CONTRIBUTING.md`, `SECURITY.md`, `docs/ARCHITECTURE.md`, `docs/ROADMAP.md` (M0–M10), and `docs/decisions/0001-project-scope.md` are in place locally.
+- **M2 Tooling (`tools/macho-inspect/`):** Zero-dependency C11 read-only Mach-O / Universal (Fat/Fat64) binary inspector CLI passing **115/115** unit tests under ASan + UBSan on macOS 27.2.1 ARM64.
+- **Preserved Upstream Research (`hotd0g/`):** Preserves the upstream `hotd0g` sandbox-escape writeup and proof-of-concept authored by **[lostfnm](https://github.com/lostfnm)** ([lostfnm/hotd0g](https://github.com/lostfnm/hotd0g), GPLv3 in [`hotd0g/LICENSE`](hotd0g/LICENSE)). *Note: `hotd0g` is a sandbox escape, not a kernel vulnerability.*
+- **Next Active Milestone:** **M0 — Target Verification** (confirming `iPhone16,2` / iOS 27.0 / `24A437` build and Darwin/XNU kernel version).
 
-A bookmark (`NSURL` bookmark data) is a table of records. What actually matters for us is the FileProvider identifier:
+## Development Prerequisites
 
-```
-fp:/<blob>/<provider>/<domain>/<item>
-fp:/<base64 HMAC>/com.apple.CloudDocs.iCloudDriveFileProvider/<domain UUID>/__fp/fs/fileID(58147)
-```
+- **macOS** on Apple Silicon or Intel (tested on macOS 27.2.1, ARM64)
+- **Xcode** and Command Line Tools (tested with Xcode 27.0, Swift 6.4, Apple Clang 21.0.0)
+- **Git** (2.x) and standard Apple inspection tools (`otool`, `nm`, `objdump`, `strings`, `codesign`, `lldb`)
 
-`<blob>` is Apple's integrity check on the identifier, a per-app HMAC-SHA256 over the provider/domain/item. This surely works as intended...
+## Quick Start
 
-`<provider>` tells iOS what FileProvider owns that file.
+```bash
+git clone https://github.com/huythedev/iosforge.git
+cd iosforge
 
-`<domain>` this field lets us pick which domain we want because a provider can serve more than one.
-
-`<item>` is the file we actually want resolved and will become more interesting once we point it to where we want it :p
-
-## The bug
-
-So how do we get something to resolve one of these for us? Back to `siriactionsd`.
-
-`siriactionsd` vends the mach service `com.apple.siri.VoiceShortcuts.xpc` which exports the `VCVoiceShortcutManagerXPCInterface` with around 70 methods. Particularly interesting is `-[VCVoiceShortcutManagerAccessWrapper resolveBookmarkData:completion:]` which takes bookmark data from the caller, resolves it and returns an `FPSandboxingURLWrapper`.
-
-```objc
-- (void)resolveBookmarkData:(NSData *)bookmarkData
-                 completion:(void (^)(FPSandboxingURLWrapper *, NSError *))completion
-{
-    NSError *error = nil;
-    BOOL stale = NO;
-    NSURL *url = [NSURL URLByResolvingBookmarkData:bookmarkData
-                                           options:0
-                                     relativeToURL:nil
-                               bookmarkDataIsStale:&stale
-                                             error:&error];
-    if (!url) { completion(nil, error); return; }
-
-    [url startAccessingSecurityScopedResource];
-    NSFileCoordinator *coordinator = [NSFileCoordinator new];
-    [coordinator coordinateReadingItemAtURL:url options:0 error:&error byAccessor:^(NSURL *u) {
-        BOOL writable = [u wf_fileIsWritable];
-        FPSandboxingURLWrapper *wrapper =
-            [FPSandboxingURLWrapper wrapperWithURL:u readonly:!writable error:&error];
-        completion(wrapper, error);
-    }];
-}
+# Build and test macho-inspect
+cd tools/macho-inspect && make test
 ```
 
-Interestingly enough this method does not utilize the check that is used for all the other ones, the VCAccessSpecifier, whose allowFileBookmarksAccess property decides whether the calling app is allowed to resolve file bookmarks at all.
-
-Here is a comparison of the vulnerable `VCVoiceShortcutManagerAccessWrapper resolveBookmarkData:completion:` and the very similar but properly gated `resolveFilePath:workflowID:completion:`.
-
-```objc
-- (void)resolveFilePath:(NSString *)path
-             workflowID:(NSString *)workflowID
-             completion:(void (^)(FPSandboxingURLWrapper *, NSError *))completion
-{
-    if (![self.accessSpecifier allowFileBookmarksAccess]) {
-        completion(nil, [NSError vc_voiceShortcutErrorWithCode:1011 reason:@"Access was denied"]);
-        return;
-    }
-
-    NSError *error = nil;
-    NSData *bookmark = [[WFDatabase defaultDatabase]
-                          bookmarkDataForWorkflowID:workflowID
-                                               path:[path stringByStandardizingPath]
-                                              error:&error];
-    if (!bookmark) { completion(nil, error); return; }
-
-    BOOL stale = NO;
-    NSURL *url = [NSURL URLByResolvingBookmarkData:bookmark.bookmarkData
-                                           options:0
-                                     relativeToURL:nil
-                               bookmarkDataIsStale:&stale
-                                             error:&error];
-    if (!url) { completion(nil, error); return; }
-
-    [url startAccessingSecurityScopedResource];
-    NSFileCoordinator *coordinator = [NSFileCoordinator new];
-    [coordinator coordinateReadingItemAtURL:url options:0 error:&error byAccessor:^(NSURL *u) {
-        BOOL writable = [u wf_fileIsWritable];
-        FPSandboxingURLWrapper *wrapper =
-            [FPSandboxingURLWrapper wrapperWithURL:u readonly:!writable error:&error];
-        completion(wrapper, error);
-    }];
-}
-```
-
-It differs in two ways, it looks up the bookmark in `WFDatabase` by `workflowID` instead of taking it from the caller and it checks `allowFileBookmarksAccess` first and returns an error when the caller isn't allowed.
-
-It looks like Apple just forgot to add the check LOL.
-
-On top of that `siriactionsd` also resolves the blob on a path that never actually checks it, so we can keep a real blob, swap the provider and item to anything, and it will still resolve.
-
-## Escalation
-
-The obvious first target were iCloud containers but I wanted more impact and the ability to read the apps real data and not just iCloud data containers.
-
-This is where `PhotosFileProvider` comes into the equation, it is vulnerable to a path traversal out of its own tree into `/private/var/mobile/Containers` and `/private/var/mobile/Media`. The only thing that actually limits us here are its own sandbox grants. So by changing the provider to `PhotosFileProvider` and setting the item to `<item> = ../../../../Data/Application` we now have read and write to the containers of other apps!
-
-The same forge also works with `LocalStorage`. We can hand it an item like `fid=<inode>` and it resolves the inode and returns the file. For this we use `fsgetpath`, it turns an inode into its real path and back, so we can now also access `/private/var/mobile/Library`.
-
-I could not figure out if the impact here can be further improved. Feel free to let me know on Discord @lostfnm or submit a PR :)
-
-## Notes to Apple
-
-I really didn't want to drop this as a 0 day. I know the risks that come with releasing it before it is fixed, but your actions force me to do it.
-
-I found and reported this vulnerability on 24/07/2026, that's FIVE months ago! Since then it looks like nothing has happened, the report hasn't moved and the Fall 2026 fix estimate just disappeared one day.
-
-I have not shared this exploit with anyone, yet at least two different people also have it in hand. I wanted to just get a bounty and go down the good path, but I cannot do that anymore. I know that I will not receive a payout if anyone releases this publicly before it's patched, and I will also get no recognition if I am not first to release it.
-
-If your system would still award researchers who reported issues first, instead of screwing all of us over, I wouldn't be forced to drop it as a 0 day.
+Key documentation:
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Dependency-driven M0–M10 jailbreak & Sileo roadmap
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Current repository structure and constraints
+- [docs/decisions/0001-project-scope.md](docs/decisions/0001-project-scope.md) — Project scope and upstream isolation ADR
+- [AGENTS.md](AGENTS.md) / [CLAUDE.md](CLAUDE.md) / [GEMINI.md](GEMINI.md) — Multi-agent workflow and Token-Saving Policy
+- [SECURITY.md](SECURITY.md) & [CONTRIBUTING.md](CONTRIBUTING.md) — Safety and Git workflow rules

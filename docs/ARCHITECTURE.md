@@ -1,0 +1,64 @@
+# iOSForge Architecture
+
+This document describes the **current** architecture of `huythedev/iosforge` only. It does not describe unimplemented or speculative modules.
+
+## 1. Current Repository Structure
+
+```text
+iosforge/
+├── README.md                  # iOSForge overview, mission, setup, and attribution
+├── .gitignore                 # Ignore rules (macOS/Xcode/local notes)
+├── AGENTS.md                  # Multi-agent roles, delegation, and safety rules
+├── CONTRIBUTING.md            # Git workflow, review, and dependency policy
+├── SECURITY.md                # Responsible research and device safety policy
+├── docs/
+│   ├── ARCHITECTURE.md        # This document (current architecture only)
+│   ├── ROADMAP.md             # Current milestones, planned work, limitations
+│   └── decisions/
+│       └── 0001-project-scope.md
+├── tools/
+│   └── macho-inspect/         # C11 read-only Mach-O / Universal (Fat) CLI inspector
+│       ├── Makefile
+│       ├── README.md
+│       ├── src/               # macho_parser.h, macho_parser.c, main.c
+│       └── tests/             # test_macho_inspect.c (115 unit tests, ASan/UBSan)
+└── hotd0g/                    # Preserved upstream PoC & writeup by lostfnm/hotd0g (GPLv3)
+    ├── LICENSE                # GNU GPLv3 (original upstream license)
+    ├── README.md              # Original hotd0g writeup with author attribution
+    └── poc/
+        ├── hotd0g.xcodeproj/
+        └── hotd0g/
+            ├── Bridging-Header.h
+            ├── ContentView.swift
+            ├── Hotd0gApp.swift
+            ├── Hotd0gShim.h
+            ├── Hotd0gShim.m
+            └── Info.plist
+```
+
+## 2. Current Components
+
+### Governance & Documentation Layer (iOSForge Foundation)
+- Defines project scope, beginner-friendly learning practices, multi-agent coordination (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`), Git hygiene (`CONTRIBUTING.md`), and security boundaries (`SECURITY.md`).
+- Maintains lightweight Architecture Decision Records under `docs/decisions/`.
+
+### `tools/macho-inspect` (Mach-O Binary Inspector CLI)
+- Zero-dependency C11 read-only parser and CLI for 64-bit Mach-O and Universal (Fat/Fat64) Apple binaries.
+- Two-pass validation-before-output architecture with overflow-safe bounds checks, terminal escape sanitization, `O_NONBLOCK` file opening, ARM64E/ARM64E_X1 decoding, and 115 ASan/UBSan unit tests.
+
+### Preserved Upstream Reference (`hotd0g/`)
+- Originally inherited from commit `7419636` (`upstream`: `lostfnm/hotd0g`, author: `lostfnm`, license: GPLv3) and relocated into `hotd0g/` with full git rename tracking and explicit attribution.
+- Contains the `hotd0g` writeup (`hotd0g/README.md`) and Swift + Objective-C Xcode project (`hotd0g/poc/`) illustrating an iOS sandbox escape proof-of-concept (`siriactionsd` bookmark resolution chained with `PhotosFileProvider` / `LocalStorage`).
+- **Status:** Preserved isolated and unexecuted strictly for read-only educational source analysis.
+
+## 3. Dependencies
+
+- **Third-party dependencies:** None.
+- **Platform toolchain:** Apple Xcode (`27.0`), Swift (`6.4`), Apple Clang (`21.0.0`), standard macOS/iOS SDKs, and built-in binary inspection utilities (`otool`, `nm`, `objdump`, `strings`, `codesign`, `lldb`).
+
+## 4. Design Constraints
+
+- **Anti-bloat:** No speculative directories, unnecessary abstractions, frameworks, or CI/CD pipelines until concrete requirements justify them.
+- **Native first:** Prefer Apple frameworks and standard C/Objective-C/Swift toolchains over external packages.
+- **Modular by need:** Keep future tools, labs, and research notes cleanly separated only when distinct responsibilities exist.
+- **Safety boundary:** Keep experimental or security-sensitive research strictly isolated from general-purpose developer utilities and never build/run unreviewed PoCs on personal devices.
