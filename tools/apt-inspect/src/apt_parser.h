@@ -24,11 +24,12 @@ typedef enum {
     AI_ERR_UNKNOWN_PACKAGE = 14,  /* --resolve target is not in the file */
     AI_ERR_MISSING_DEP = 15,      /* a reachable dependency has no stanza */
     AI_ERR_CYCLE = 16,            /* dependency cycle among reachable packages */
-    AI_ERR_BAD_ENVELOPE = 17      /* malformed OpenPGP clearsigned envelope */
+    AI_ERR_BAD_ENVELOPE = 17,     /* malformed OpenPGP clearsigned envelope */
+    AI_ERR_DUPLICATE_ENTRY = 18   /* Release SHA256 list repeats a path */
 } ai_status_t;
 
 typedef struct {
-    bool strict_rootless; /* accept only Architecture iphoneos-arm64 or all */
+    bool strict_rootless; /* only Architecture iphoneos-arm64 or all; Maintainer and Description required */
     const char *resolve;  /* package to resolve, or NULL */
 } ai_options_t;
 
@@ -47,10 +48,13 @@ const char *ai_status_string(ai_status_t status);
  * - The whole file (and the dependency walk, if requested) is validated first;
  *   nothing is written to `out` unless the result is AI_OK.
  * - `opts`, `out` and `summary` may be NULL. `summary` is zeroed on entry.
- * - Without opts->resolve the package table is printed; with it, the install
- *   order (leaves first) of that package and its reachable dependencies.
- * - Only the first alternative of "a | b" is followed; version constraints are
- *   ignored (no version comparison). Duplicate Package names are rejected.
+ * - Without opts->resolve the package table is printed; with it, the "Dependency
+ *   Order" (leaves first) of that package and its reachable dependencies.
+ *   This is not dpkg unpack/configure scheduling.
+ * - Pre-Depends are followed before Depends. For "a | b" the first alternative
+ *   present in the index is followed. Version constraints are ignored.
+ * - Several stanzas may share a Package name if (Package, Version, Architecture)
+ *   differ; an exact repeat is rejected. --resolve uses the LAST stanza of a name.
  */
 ai_status_t ai_packages_buffer(const uint8_t *buf, size_t len, const ai_options_t *opts,
                                FILE *out, ai_summary_t *summary);

@@ -35,8 +35,8 @@ typedef struct {
 } ai_stanza_t;
 
 typedef struct {
-    const char *name, *ver, *arch, *deps; /* point into the input buffer */
-    size_t name_len, ver_len, arch_len, deps_len;
+    const char *name, *ver, *arch, *pre, *deps; /* point into the input buffer */
+    size_t name_len, ver_len, arch_len, pre_len, deps_len;
     uint64_t size;
 } ai_pkg_t;
 
@@ -66,6 +66,7 @@ const char *ai_status_string(ai_status_t status) {
         case AI_ERR_MISSING_DEP: return "missing dependency";
         case AI_ERR_CYCLE: return "dependency cycle";
         case AI_ERR_BAD_ENVELOPE: return "malformed OpenPGP clearsigned envelope";
+        case AI_ERR_DUPLICATE_ENTRY: return "duplicate path in SHA256 list";
         default: return "unknown error";
     }
 }
@@ -97,17 +98,17 @@ static bool ai_is_alnum_lc(char c) { return (c >= 'a' && c <= 'z') || (c >= '0' 
 
 static bool ai_is_alnum(char c) { return ai_is_alnum_lc(ai_lower(c)); }
 
-static bool ai_name_eq_ci(const char *a, size_t alen, const char *lit) {
-    size_t n = strlen(lit);
-    if (alen != n) {
-        return false;
-    }
+static bool ai_ci_equal(const char *a, const char *b, size_t n) {
     for (size_t i = 0; i < n; ++i) {
-        if (ai_lower(a[i]) != ai_lower(lit[i])) {
+        if (ai_lower(a[i]) != ai_lower(b[i])) {
             return false;
         }
     }
     return true;
+}
+
+static bool ai_name_eq_ci(const char *a, size_t alen, const char *lit) {
+    return alen == strlen(lit) && ai_ci_equal(a, lit, alen);
 }
 
 static size_t ai_line_end(const char *b, size_t len, size_t pos) {
@@ -115,11 +116,11 @@ static size_t ai_line_end(const char *b, size_t len, size_t pos) {
     return nl != NULL ? (size_t)(nl - b) : len;
 }
 
-/* Only \n and \t are allowed control bytes: no NUL, CR, ESC, DEL. */
-static bool ai_text_ok(const char *b, size_t len) {
+/* Only \n and \t (and CR when allowed) are valid control bytes: no NUL, ESC, DEL. */
+static bool ai_text_ok(const char *b, size_t len, bool allow_cr) {
     for (size_t i = 0; i < len; ++i) {
         unsigned char c = (unsigned char)b[i];
-        if (c != '\n' && c != '\t' && (c < 0x20U || c == 0x7FU)) {
+        if (c != '\n' && c != '\t' && !(allow_cr && c == '\r') && (c < 0x20U || c == 0x7FU)) {
             return false;
         }
     }
@@ -300,6 +301,11 @@ static ai_status_t ai_read_stanza(const char *b, size_t len, size_t *pos, ai_sta
             while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t')) {
                 --ve;
             }
+            for (size_t k = 0; k < st->n; ++k) { /* any repeated name, not only queried ones */
+                if (st->f[k].name_len == name_len && ai_ci_equal(st->f[k].name, b + p, name_len)) {
+                    return AI_ERR_DUPLICATE_FIELD;
+                }
+            }
             ai_field_t *f = &st->f[st->n++];
             f->name = b + p;
             f->name_len = name_len;
@@ -389,7 +395,8 @@ static bool ai_dep_atom(const char *s, size_t n, size_t *pos, const char **name,
 enum { AI_DEP_ITEM = 0, AI_DEP_END = 1, AI_DEP_BAD = 2 };
 
 /* Next comma-separated relation; takes the first alternative of "a | b". */
-static int ai_next_dep(const char *s, size_t n, size_t *pos, const char **name, size_t *nlen) {
+static int ai_next_dep(const char *s, size_t n, size_t *pos, const char **name, size_t *nlen, size_t *gs,
+                       size_t *ge) {
     size_t p = *pos;
     while (p < n && ai_is_ws(s[p])) {
         ++p;
@@ -398,6 +405,7 @@ static int ai_next_dep(const char *s, size_t n, size_t *pos, const char **name, 
         *pos = p;
         return AI_DEP_END;
     }
+    *gs = p;
     if (!ai_dep_atom(s, n, &p, name, nlen)) {
         return AI_DEP_BAD;
     }
@@ -409,6 +417,7 @@ static int ai_next_dep(const char *s, size_t n, size_t *pos, const char **name, 
             return AI_DEP_BAD;
         }
     }
+    *ge = p;
     if (p < n) {
         if (s[p] != ',') {
             return AI_DEP_BAD;
@@ -428,46 +437,53 @@ static int ai_next_dep(const char *s, size_t n, size_t *pos, const char **name, 
 static bool ai_deps_valid(const char *s, size_t n) {
     size_t pos = 0;
     const char *name;
-    size_t nlen;
+    size_t nlen, gs, ge;
     int r;
-    while ((r = ai_next_dep(s, n, &pos, &name, &nlen)) == AI_DEP_ITEM) {
+    while ((r = ai_next_dep(s, n, &pos, &name, &nlen, &gs, &ge)) == AI_DEP_ITEM) {
     }
     return r == AI_DEP_END;
 }
 
+static int ai_span_cmp(const char *a, size_t al, const char *b, size_t bl) {
+    int c = memcmp(a, b, al < bl ? al : bl);
+    return c != 0 ? c : (al < bl ? -1 : (al > bl ? 1 : 0));
+}
+
+/* Sorted by (name, stanza order): the last stanza of a name is the last element of its run. */
 static int ai_pkg_cmp(const void *a, const void *b) {
     const ai_pkg_t *pa = *(const ai_pkg_t *const *)a;
     const ai_pkg_t *pb = *(const ai_pkg_t *const *)b;
-    size_t m = pa->name_len < pb->name_len ? pa->name_len : pb->name_len;
-    int c = memcmp(pa->name, pb->name, m);
-    if (c != 0) {
-        return c;
-    }
-    if (pa->name_len != pb->name_len) {
-        return pa->name_len < pb->name_len ? -1 : 1;
-    }
-    return pa < pb ? -1 : (pa > pb ? 1 : 0);
+    int c = ai_span_cmp(pa->name, pa->name_len, pb->name, pb->name_len);
+    return c != 0 ? c : (pa < pb ? -1 : (pa > pb ? 1 : 0));
 }
 
-/* Binary search in the name-sorted pointer table. */
+/* Sorted by (name, version, architecture): exact duplicates become neighbours. */
+static int ai_pkg_cmp_full(const void *a, const void *b) {
+    const ai_pkg_t *pa = *(const ai_pkg_t *const *)a;
+    const ai_pkg_t *pb = *(const ai_pkg_t *const *)b;
+    int c = ai_span_cmp(pa->name, pa->name_len, pb->name, pb->name_len);
+    if (c == 0) {
+        c = ai_span_cmp(pa->ver, pa->ver_len, pb->ver, pb->ver_len);
+    }
+    if (c == 0) {
+        c = ai_span_cmp(pa->arch, pa->arch_len, pb->arch, pb->arch_len);
+    }
+    return c != 0 ? c : (pa < pb ? -1 : (pa > pb ? 1 : 0));
+}
+
+/* Returns the LAST stanza with this name (multi-version repos: highest stanza index wins). */
 static const ai_pkg_t *ai_lookup(const ai_pkg_t *const *sorted, size_t n, const char *name, size_t nlen) {
     size_t lo = 0, hi = n;
-    while (lo < hi) {
+    while (lo < hi) { /* first element whose name is greater than `name` */
         size_t mid = lo + (hi - lo) / 2;
-        const ai_pkg_t *p = sorted[mid];
-        size_t m = p->name_len < nlen ? p->name_len : nlen;
-        int c = memcmp(p->name, name, m);
-        if (c == 0 && p->name_len != nlen) {
-            c = p->name_len < nlen ? -1 : 1;
-        }
-        if (c == 0) {
-            return p;
-        }
-        if (c < 0) {
+        if (ai_span_cmp(sorted[mid]->name, sorted[mid]->name_len, name, nlen) <= 0) {
             lo = mid + 1;
         } else {
             hi = mid;
         }
+    }
+    if (lo > 0 && ai_span_cmp(sorted[lo - 1]->name, sorted[lo - 1]->name_len, name, nlen) == 0) {
+        return sorted[lo - 1];
     }
     return NULL;
 }
@@ -475,11 +491,12 @@ static const ai_pkg_t *ai_lookup(const ai_pkg_t *const *sorted, size_t n, const 
 typedef struct {
     size_t idx;
     size_t cursor;
+    int phase; /* 0 = Pre-Depends, 1 = Depends */
 } ai_frame_t;
 
 /*
  * Iterative depth-first search (no recursion, so a long chain cannot overflow the C stack).
- * Writes the install order (leaves first, dependencies in declared order) to `order`.
+ * Writes the dependency order (leaves first; Pre-Depends before Depends, declared order) to `order`.
  */
 static ai_status_t ai_resolve(const ai_pkg_t *pkgs, size_t count, const ai_pkg_t *const *sorted,
                               const ai_pkg_t *root, size_t *order, size_t *order_len, ai_summary_t *sum) {
@@ -493,21 +510,41 @@ static ai_status_t ai_resolve(const ai_pkg_t *pkgs, size_t count, const ai_pkg_t
     ai_status_t status = AI_OK;
     size_t depth = 0, n_order = 0;
     stack[depth].idx = (size_t)(root - pkgs);
-    stack[depth++].cursor = 0;
+    stack[depth].cursor = 0;
+    stack[depth++].phase = 0;
     color[stack[0].idx] = 1;
 
     while (depth > 0 && status == AI_OK) {
         ai_frame_t *fr = &stack[depth - 1];
         const ai_pkg_t *cur = &pkgs[fr->idx];
         const char *dn;
-        size_t dl;
-        if (ai_next_dep(cur->deps, cur->deps_len, &fr->cursor, &dn, &dl) != AI_DEP_ITEM) {
-            color[fr->idx] = 2; /* Depends was validated in pass 1, so this is AI_DEP_END */
+        size_t dl, gs, ge;
+        const char *span = fr->phase == 0 ? cur->pre : cur->deps;
+        size_t span_len = fr->phase == 0 ? cur->pre_len : cur->deps_len;
+        if (ai_next_dep(span, span_len, &fr->cursor, &dn, &dl, &gs, &ge) != AI_DEP_ITEM) {
+            if (fr->phase == 0) { /* both fields were validated in pass 1, so this is AI_DEP_END */
+                fr->phase = 1;
+                fr->cursor = 0;
+                continue;
+            }
+            color[fr->idx] = 2;
             order[n_order++] = fr->idx;
             --depth;
             continue;
         }
-        const ai_pkg_t *dep = ai_lookup(sorted, count, dn, dl);
+        /* first alternative of "a | b | c" that exists in the index */
+        const ai_pkg_t *dep = NULL;
+        for (size_t q = gs; dep == NULL && q < ge;) {
+            const char *an;
+            size_t al;
+            if (!ai_dep_atom(span, ge, &q, &an, &al)) {
+                break;
+            }
+            dep = ai_lookup(sorted, count, an, al);
+            if (q < ge && span[q] == '|') {
+                ++q;
+            }
+        }
         if (dep == NULL) {
             (void)snprintf(sum->detail, sizeof(sum->detail), "%.*s needs %.*s", (int)cur->name_len, cur->name,
                            (int)dl, dn);
@@ -532,7 +569,8 @@ static ai_status_t ai_resolve(const ai_pkg_t *pkgs, size_t count, const ai_pkg_t
         } else if (color[di] == 0) {
             color[di] = 1;
             stack[depth].idx = di;
-            stack[depth++].cursor = 0;
+            stack[depth].cursor = 0;
+            stack[depth++].phase = 0;
         }
     }
     free(color);
@@ -565,7 +603,7 @@ ai_status_t ai_packages_buffer(const uint8_t *buf, size_t len, const ai_options_
         return AI_ERR_TOO_LARGE;
     }
     const char *b = (const char *)buf;
-    if (!ai_text_ok(b, len)) {
+    if (!ai_text_ok(b, len, false)) {
         (void)snprintf(sum->detail, sizeof(sum->detail), "NUL, CR or control byte in input");
         return AI_ERR_MALFORMED;
     }
@@ -593,15 +631,26 @@ ai_status_t ai_packages_buffer(const uint8_t *buf, size_t len, const ai_options_
             break;
         }
         size_t no = count + 1;
-        const ai_field_t *fp, *fv, *fa, *ff, *fs, *fh, *fd;
+        const ai_field_t *fp, *fv, *fa, *ff, *fs, *fh, *fd, *fpd, *fm = NULL, *fdesc = NULL;
         if ((status = ai_get_line(st, "Package", true, no, sum, &fp)) != AI_OK ||
             (status = ai_get_line(st, "Version", true, no, sum, &fv)) != AI_OK ||
             (status = ai_get_line(st, "Architecture", true, no, sum, &fa)) != AI_OK ||
             (status = ai_get_line(st, "Filename", true, no, sum, &ff)) != AI_OK ||
             (status = ai_get_line(st, "Size", true, no, sum, &fs)) != AI_OK ||
             (status = ai_get_line(st, "SHA256", true, no, sum, &fh)) != AI_OK ||
-            (status = ai_get(st, "Depends", &fd)) != AI_OK) {
+            (status = ai_get(st, "Depends", &fd)) != AI_OK || (status = ai_get(st, "Pre-Depends", &fpd)) != AI_OK) {
             break;
+        }
+        if (strict) { /* M7 contract: rootless packages must carry Maintainer and Description */
+            status = ai_get_line(st, "Maintainer", true, no, sum, &fm);
+            if (status == AI_OK && (status = ai_get(st, "Description", &fdesc)) == AI_OK &&
+                (fdesc == NULL || fdesc->first_len == 0)) {
+                ai_detail(sum, no, "Description");
+                status = AI_ERR_MISSING_FIELD;
+            }
+            if (status != AI_OK) {
+                break;
+            }
         }
         uint64_t size = 0;
         if (!ai_valid_pkgname(fp->val, fp->first_len)) {
@@ -629,6 +678,9 @@ ai_status_t ai_packages_buffer(const uint8_t *buf, size_t len, const ai_options_
         } else if (fd != NULL && (fd->first_len == 0 || !ai_deps_valid(fd->val, fd->total_len))) {
             ai_detail(sum, no, "Depends");
             status = AI_ERR_BAD_DEPENDS;
+        } else if (fpd != NULL && (fpd->first_len == 0 || !ai_deps_valid(fpd->val, fpd->total_len))) {
+            ai_detail(sum, no, "Pre-Depends");
+            status = AI_ERR_BAD_DEPENDS;
         } else if (count >= AI_MAX_PACKAGES) {
             (void)snprintf(sum->detail, sizeof(sum->detail), "more than %u packages", AI_MAX_PACKAGES);
             status = AI_ERR_TOO_LARGE;
@@ -653,6 +705,8 @@ ai_status_t ai_packages_buffer(const uint8_t *buf, size_t len, const ai_options_
         p->ver_len = fv->first_len;
         p->arch = fa->val;
         p->arch_len = fa->first_len;
+        p->pre = fpd != NULL ? fpd->val : "";
+        p->pre_len = fpd != NULL ? fpd->total_len : 0;
         p->deps = fd != NULL ? fd->val : "";
         p->deps_len = fd != NULL ? fd->total_len : 0;
         p->size = size;
@@ -663,27 +717,33 @@ ai_status_t ai_packages_buffer(const uint8_t *buf, size_t len, const ai_options_
         status = AI_ERR_MALFORMED;
     }
 
-    /* One stanza per Package name keeps the resolver deterministic (shortcut: no multi-version repos). */
+    /* Same name is fine for different (version, architecture); an exact repeat is not. */
+    const ai_pkg_t **by_tuple = NULL;
     if (status == AI_OK) {
         sorted = (const ai_pkg_t **)malloc(count * sizeof(*sorted));
+        by_tuple = (const ai_pkg_t **)malloc(count * sizeof(*by_tuple));
         order = (size_t *)malloc(count * sizeof(*order));
-        if (sorted == NULL || order == NULL) {
+        if (sorted == NULL || by_tuple == NULL || order == NULL) {
             status = AI_ERR_IO;
         } else {
             for (size_t i = 0; i < count; ++i) {
                 sorted[i] = &pkgs[i];
+                by_tuple[i] = &pkgs[i];
             }
             qsort(sorted, count, sizeof(*sorted), ai_pkg_cmp);
+            qsort(by_tuple, count, sizeof(*by_tuple), ai_pkg_cmp_full);
             for (size_t i = 1; i < count && status == AI_OK; ++i) {
-                if (sorted[i]->name_len == sorted[i - 1]->name_len &&
-                    memcmp(sorted[i]->name, sorted[i - 1]->name, sorted[i]->name_len) == 0) {
-                    (void)snprintf(sum->detail, sizeof(sum->detail), "duplicate Package %.*s",
-                                   (int)sorted[i]->name_len, sorted[i]->name);
+                if (ai_span_cmp(by_tuple[i]->name, by_tuple[i]->name_len, by_tuple[i - 1]->name, by_tuple[i - 1]->name_len) == 0 &&
+                    ai_span_cmp(by_tuple[i]->ver, by_tuple[i]->ver_len, by_tuple[i - 1]->ver, by_tuple[i - 1]->ver_len) == 0 &&
+                    ai_span_cmp(by_tuple[i]->arch, by_tuple[i]->arch_len, by_tuple[i - 1]->arch, by_tuple[i - 1]->arch_len) == 0) {
+                    (void)snprintf(sum->detail, sizeof(sum->detail), "duplicate Package %.*s %.*s", (int)by_tuple[i]->name_len,
+                                   by_tuple[i]->name, (int)by_tuple[i]->ver_len, by_tuple[i]->ver);
                     status = AI_ERR_DUPLICATE_PACKAGE;
                 }
             }
         }
     }
+    free((void *)by_tuple);
 
     if (status == AI_OK && want != NULL) {
         const ai_pkg_t *root = ai_lookup(sorted, count, want, strlen(want));
@@ -702,7 +762,7 @@ ai_status_t ai_packages_buffer(const uint8_t *buf, size_t len, const ai_options_
         if (out != NULL) {
             fprintf(out, "Packages: %zu (strict-rootless %s)\n", count, strict ? "on" : "off");
             if (want != NULL) {
-                fprintf(out, "Install order for %s (%zu packages, leaves first):\n", want, order_len);
+                fprintf(out, "Dependency Order for %s (%zu packages, dependencies before dependents):\n", want, order_len);
                 for (size_t i = 0; i < order_len; ++i) {
                     fprintf(out, "  %zu. ", i + 1);
                     ai_print_pkg(out, &pkgs[order[i]]);
@@ -723,11 +783,15 @@ ai_status_t ai_packages_buffer(const uint8_t *buf, size_t len, const ai_options_
 
 /* ---------- Release / InRelease ---------- */
 
+/* End of a line without its optional CR (CRLF is accepted at armor boundaries). */
+static size_t ai_trim_cr(const char *b, size_t s, size_t e) { return (e > s && b[e - 1] == '\r') ? e - 1 : e; }
+
 static bool ai_line_is(const char *b, size_t s, size_t e, const char *lit) {
     size_t n = strlen(lit);
     return e - s == n && memcmp(b + s, lit, n) == 0;
 }
 
+/* Non-empty line made only of Base64 characters. */
 static bool ai_b64_line(const char *b, size_t s, size_t e) {
     if (s == e) {
         return false;
@@ -740,32 +804,38 @@ static bool ai_b64_line(const char *b, size_t s, size_t e) {
     return true;
 }
 
-/* Consumes "Key: value" armor header lines up to and including the blank line. */
+/* Consumes "Key: value" armor header lines (non-empty key) up to and including the blank line. */
 static bool ai_armor_headers(const char *b, size_t len, size_t *pos) {
     size_t p = *pos;
-    for (;;) {
-        if (p >= len) {
-            return false;
-        }
+    while (p < len) {
         size_t e = ai_line_end(b, len, p);
-        if (e == p) {
-            *pos = p + 1;
+        size_t t = ai_trim_cr(b, p, e);
+        if (t == p) {
+            *pos = e + 1;
             return true;
         }
-        if (memchr(b + p, ':', e - p) == NULL) {
+        const char *colon = memchr(b + p, ':', t - p);
+        if (colon == NULL || colon == b + p) {
             return false;
+        }
+        for (const char *k = b + p; k < colon; ++k) {
+            if ((unsigned char)*k <= 0x20U || (unsigned char)*k >= 0x7FU) {
+                return false;
+            }
         }
         p = e + 1;
     }
+    return false;
 }
 
 /*
- * Checks the clearsigned envelope shape (headers, dash-escaped body, armored signature block, no
- * trailing data) and returns the unescaped body. The signature itself is NOT verified.
+ * Checks the clearsigned envelope shape (headers, dash-escaped body, armored signature block with a
+ * real Base64 payload, no trailing data) and returns the unescaped, CR-stripped body.
+ * The signature itself is NOT verified.
  */
 static ai_status_t ai_unwrap_clearsign(const char *b, size_t len, char **body, size_t *body_len) {
     size_t p = ai_line_end(b, len, 0);
-    if (!ai_line_is(b, 0, p, AI_PGP_SIGNED) || p >= len) {
+    if (!ai_line_is(b, 0, ai_trim_cr(b, 0, p), AI_PGP_SIGNED) || p >= len) {
         return AI_ERR_BAD_ENVELOPE;
     }
     ++p;
@@ -780,23 +850,24 @@ static ai_status_t ai_unwrap_clearsign(const char *b, size_t len, char **body, s
     bool sig = false;
     while (p < len) {
         e = ai_line_end(b, len, p);
-        if (ai_line_is(b, p, e, AI_PGP_SIG_BEGIN)) {
+        size_t t = ai_trim_cr(b, p, e);
+        if (ai_line_is(b, p, t, AI_PGP_SIG_BEGIN)) {
             sig = true;
             break;
         }
         size_t s = p;
-        if (e > p && b[p] == '-') { /* a leading '-' must be dash-escaped as "- " */
-            if (e - p < 2 || b[p + 1] != ' ') {
+        if (t > p && b[p] == '-') { /* a leading '-' must be dash-escaped as "- "; the line stays body text */
+            if (t - p < 2 || b[p + 1] != ' ') {
                 break;
             }
             s = p + 2;
         }
-        memcpy(out + o, b + s, e - s);
-        o += e - s;
+        memcpy(out + o, b + s, t - s);
+        o += t - s;
         out[o++] = '\n';
         p = e + 1;
     }
-    size_t data = 0;
+    size_t payload = 0;
     bool end = false;
     if (sig) {
         p = e + 1;
@@ -804,27 +875,40 @@ static ai_status_t ai_unwrap_clearsign(const char *b, size_t len, char **body, s
     }
     while (sig && p < len) {
         e = ai_line_end(b, len, p);
-        if (ai_line_is(b, p, e, AI_PGP_SIG_END)) {
+        size_t t = ai_trim_cr(b, p, e);
+        if (ai_line_is(b, p, t, AI_PGP_SIG_END)) {
             end = true;
             p = e + 1;
             break;
         }
-        if (!ai_b64_line(b, p, e)) {
+        if (!ai_b64_line(b, p, t)) {
             break;
         }
-        ++data;
+        payload += b[p] != '=' ? 1U : 0U; /* "=xxxx" checksum and "====" padding lines are not payload */
         p = e + 1;
     }
-    while (end && p < len && b[p] == '\n') {
-        ++p;
+    while (end && p < len) {
+        if (b[p] == '\n') {
+            ++p;
+        } else if (b[p] == '\r' && p + 1 < len && b[p + 1] == '\n') {
+            p += 2;
+        } else {
+            break;
+        }
     }
-    if (!sig || !end || data == 0 || p < len) {
+    if (!sig || !end || payload == 0 || p < len) {
         free(out);
         return AI_ERR_BAD_ENVELOPE;
     }
     *body = out;
     *body_len = o;
     return AI_OK;
+}
+
+static int ai_entry_cmp(const void *a, const void *b) {
+    const ai_entry_t *ea = *(const ai_entry_t *const *)a;
+    const ai_entry_t *eb = *(const ai_entry_t *const *)b;
+    return ai_span_cmp(ea->path, ea->path_len, eb->path, eb->path_len);
 }
 
 typedef struct {
@@ -932,6 +1016,25 @@ static ai_status_t ai_parse_release_body(const char *b, size_t len, ai_release_t
         (void)snprintf(sum->detail, sizeof(sum->detail), "SHA256 list is empty");
         status = AI_ERR_MALFORMED;
     }
+    if (status == AI_OK) { /* one hash/size per path: sort pointers by path and compare neighbours */
+        const ai_entry_t **byp = (const ai_entry_t **)malloc(rel->n_entries * sizeof(*byp));
+        if (byp == NULL) {
+            status = AI_ERR_IO;
+        } else {
+            for (size_t i = 0; i < rel->n_entries; ++i) {
+                byp[i] = &rel->entries[i];
+            }
+            qsort(byp, rel->n_entries, sizeof(*byp), ai_entry_cmp);
+            for (size_t i = 1; i < rel->n_entries && status == AI_OK; ++i) {
+                if (ai_span_cmp(byp[i]->path, byp[i]->path_len, byp[i - 1]->path, byp[i - 1]->path_len) == 0) {
+                    (void)snprintf(sum->detail, sizeof(sum->detail), "duplicate path %.*s", (int)byp[i]->path_len,
+                                   byp[i]->path);
+                    status = AI_ERR_DUPLICATE_ENTRY;
+                }
+            }
+            free((void *)byp);
+        }
+    }
     if (status == AI_OK) { /* nothing but blank lines may follow the stanza */
         bool more = false;
         status = ai_read_stanza(b, len, &pos, st, &more);
@@ -972,18 +1075,21 @@ ai_status_t ai_release_buffer(const uint8_t *buf, size_t len, FILE *out, ai_summ
         return AI_ERR_TOO_LARGE;
     }
     const char *b = (const char *)buf;
-    if (!ai_text_ok(b, len)) {
+    bool signed_msg = len >= 14 && memcmp(b, "-----BEGIN PGP", 14) == 0;
+    if (!ai_text_ok(b, len, signed_msg)) { /* CRLF is only tolerated inside an armored envelope */
         (void)snprintf(sum->detail, sizeof(sum->detail), "NUL, CR or control byte in input");
         return AI_ERR_MALFORMED;
     }
 
     char *body_copy = NULL;
     size_t blen = len;
-    bool signed_msg = len >= 14 && memcmp(b, "-----BEGIN PGP", 14) == 0;
     ai_status_t status = AI_OK;
     if (signed_msg) {
         status = ai_unwrap_clearsign(b, len, &body_copy, &blen);
-        if (status == AI_OK) {
+        if (status == AI_OK && !ai_text_ok(body_copy, blen, false)) {
+            (void)snprintf(sum->detail, sizeof(sum->detail), "stray CR in signed body");
+            status = AI_ERR_MALFORMED;
+        } else if (status == AI_OK) {
             b = body_copy;
         } else if (status == AI_ERR_BAD_ENVELOPE) {
             (void)snprintf(sum->detail, sizeof(sum->detail), "clearsigned envelope");

@@ -33,7 +33,7 @@ static int g_checks = 0, g_failed = 0, g_tests = 0;
 static char *stanza(const char *name, const char *arch, const char *deps, const char *filename,
                     const char *size, const char *sha) {
     char *s = malloc(2048);
-    int n = snprintf(s, 2048, "Package: %s\nVersion: 1.0\nArchitecture: %s\nFilename: %s\nSize: %s\nSHA256: %s\n",
+    int n = snprintf(s, 2048, "Package: %s\nVersion: 1.0\nArchitecture: %s\nFilename: %s\nSize: %s\nSHA256: %s\nMaintainer: Test <t@example.invalid>\n",
                      name, arch, filename, size, sha);
     if (deps != NULL) {
         n += snprintf(s + n, (size_t)(2048 - n), "Depends: %s\n", deps);
@@ -138,14 +138,21 @@ static void test_resolve_order(void) {
 }
 
 static void test_alternatives_and_constraints(void) {
-    /* only the first alternative is followed: "ghost" is never looked up */
+    /* the first alternative that exists is followed */
     char *t = cat(simple("base", NULL), simple("dpkg", "base"));
     t = cat(t, simple("tool", "dpkg (>= 1.0) [iphoneos-arm64], base:any (<< 9) | ghost"));
     ai_summary_t sum;
     CHECK(pk_resolve(t, "tool", NULL, &sum) == AI_OK && sum.resolved_count == 3);
     free(t);
     t = cat(simple("base", NULL), simple("tool", "ghost | base"));
+    CHECK(pk_resolve(t, "tool", NULL, &sum) == AI_OK && sum.resolved_count == 2); /* falls back to base */
+    free(t);
+    t = cat(simple("base", NULL), simple("tool", "ghost | phantom (>= 1) | base:any, base"));
+    CHECK(pk_resolve(t, "tool", NULL, &sum) == AI_OK && sum.resolved_count == 2); /* third alternative */
+    free(t);
+    t = cat(simple("base", NULL), simple("tool", "ghost | phantom"));
     CHECK(pk_resolve(t, "tool", NULL, &sum) == AI_ERR_MISSING_DEP);
+    CHECK(strstr(sum.detail, "tool needs ghost") != NULL);
     free(t);
 }
 
@@ -538,6 +545,213 @@ static void test_release_escape_output(void) {
     free(t);
 }
 
+
+/* ---------- Review-fix tests ---------- */
+
+static char *vstanza(const char *name, const char *ver, const char *arch, const char *extra) {
+    char *s = malloc(2048);
+    snprintf(s, 2048,
+             "Package: %s\nVersion: %s\nArchitecture: %s\nFilename: pool/%s.deb\nSize: 5\nSHA256: " HASH
+             "\nMaintainer: T <t@example.invalid>\nDescription: d\n%s%s\n",
+             name, ver, arch, name, extra, extra[0] != '\0' ? "\n" : "");
+    return s;
+}
+
+static void test_release_duplicate_paths(void) {
+    const char *pre = "Origin: o\nSuite: s\nArchitectures: all\nComponents: main\nSHA256:\n";
+    const char *other = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    char t[1024];
+    snprintf(t, sizeof t, "%s " HASH " 1 main/Packages\n %s 2 main/Packages\n", pre, other); /* conflicting hash+size */
+    char *cap;
+    ai_summary_t sum;
+    CHECK(rl(t, &cap, &sum) == AI_ERR_DUPLICATE_ENTRY);
+    CHECK(cap[0] == '\0' && strstr(sum.detail, "main/Packages") != NULL);
+    free(cap);
+    snprintf(t, sizeof t, "%s " HASH " 1 a/x\n " HASH " 1 b/x\n " HASH " 1 a/x\n", pre); /* non-adjacent, identical */
+    CHECK(rl(t, NULL, NULL) == AI_ERR_DUPLICATE_ENTRY);
+    snprintf(t, sizeof t, "%s " HASH " 1 a/x\n " HASH " 1 a/xy\n " HASH " 1 b/x\n", pre); /* prefixes are distinct */
+    CHECK(rl(t, NULL, NULL) == AI_OK);
+    char *sg = clearsign(t, GOOD_SIG);
+    CHECK(rl(sg, NULL, NULL) == AI_OK);
+    free(sg);
+}
+
+static void test_armor_hardening(void) {
+    char *t = clearsign(REL_BODY, "iQIz\n=AbCd\n-----END PGP SIGNATURE-----\n"), *r;
+    CHECK(rl(t, NULL, NULL) == AI_OK);
+    free(t);
+    t = clearsign(REL_BODY, "=AbCd\n-----END PGP SIGNATURE-----\n"); /* checksum only */
+    CHECK(rl(t, NULL, NULL) == AI_ERR_BAD_ENVELOPE);
+    free(t);
+    t = clearsign(REL_BODY, "====\n-----END PGP SIGNATURE-----\n"); /* padding only */
+    CHECK(rl(t, NULL, NULL) == AI_ERR_BAD_ENVELOPE);
+    free(t);
+    t = clearsign(REL_BODY, "====\n=AbCd\n-----END PGP SIGNATURE-----\n");
+    CHECK(rl(t, NULL, NULL) == AI_ERR_BAD_ENVELOPE);
+    free(t);
+    /* armor header with an empty key, a space in the key, or no colon */
+    const char *hdr[] = { ": SHA256", "Ha sh: SHA256", "Hash SHA256" };
+    for (size_t i = 0; i < 3; ++i) {
+        t = malloc(strlen(REL_BODY) + 256);
+        sprintf(t, "-----BEGIN PGP SIGNED MESSAGE-----\n%s\n\n%s-----BEGIN PGP SIGNATURE-----\n\n" GOOD_SIG, hdr[i], REL_BODY);
+        CHECK(rl(t, NULL, NULL) == AI_ERR_BAD_ENVELOPE);
+        free(t);
+    }
+    t = malloc(strlen(REL_BODY) + 256);
+    sprintf(t, "-----BEGIN PGP SIGNED MESSAGE-----\n\n%s-----BEGIN PGP SIGNATURE-----\n\n" GOOD_SIG, REL_BODY); /* no headers */
+    CHECK(rl(t, NULL, NULL) == AI_OK);
+    free(t);
+    t = malloc(strlen(REL_BODY) + 256);
+    sprintf(t, "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n%s-----BEGIN PGP SIGNATURE-----\nVersion: GnuPG\n\n" GOOD_SIG,
+            REL_BODY); /* signature armor header */
+    CHECK(rl(t, NULL, NULL) == AI_OK);
+    free(t);
+    t = malloc(strlen(REL_BODY) + 256);
+    sprintf(t, "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n%s-----BEGIN PGP SIGNATURE-----\n: x\n\n" GOOD_SIG, REL_BODY);
+    CHECK(rl(t, NULL, NULL) == AI_ERR_BAD_ENVELOPE);
+    free(t);
+
+    /* CRLF everywhere is accepted for InRelease and gives the same result as LF */
+    char *lf = clearsign(REL_BODY, GOOD_SIG), *crlf = malloc(strlen(lf) * 2 + 1), *w = crlf;
+    for (const char *q = lf; *q; ++q) {
+        if (*q == '\n') {
+            *w++ = '\r';
+        }
+        *w++ = *q;
+    }
+    *w = '\0';
+    ai_summary_t sum;
+    CHECK(rl(crlf, &r, &sum) == AI_OK && sum.clearsigned && sum.entry_count == 2);
+    CHECK(strstr(r, "Origin: Procursus Test") != NULL && strchr(r, '\r') == NULL);
+    free(r);
+    strcat(crlf, "\r\n\r\n"); /* trailing CRLF blank lines after END */
+    CHECK(rl(crlf, NULL, NULL) == AI_OK);
+    strcat(crlf, "x");
+    CHECK(rl(crlf, NULL, NULL) == AI_ERR_BAD_ENVELOPE);
+    free(crlf);
+    free(lf);
+    /* a bare CR inside a body line is still rejected, and CR in a plain Release too */
+    char *mid = strdup(REL_BODY);
+    mid[2] = '\r';
+    t = clearsign(mid, GOOD_SIG);
+    CHECK(rl(t, NULL, NULL) == AI_ERR_MALFORMED);
+    free(t);
+    free(mid);
+    CHECK(rl("Origin: o\r\nSuite: s\r\n", NULL, NULL) == AI_ERR_MALFORMED);
+
+    /* "- -----BEGIN PGP SIGNATURE-----" is body text, not the signature start (so the body is bad Deb822) */
+    char *esc = malloc(strlen(REL_BODY) + 64);
+    sprintf(esc, "%s- -----BEGIN PGP SIGNATURE-----\n", REL_BODY);
+    t = clearsign(esc, GOOD_SIG);
+    CHECK(rl(t, NULL, NULL) == AI_ERR_MALFORMED);
+    free(t);
+    free(esc);
+}
+
+static void test_pre_depends(void) {
+    ai_summary_t sum;
+    char *cap;
+    char *t = cat(cat(vstanza("zlib", "1", "all", ""), vstanza("alpha", "1", "all", "")),
+                  vstanza("tool", "1", "all", "Depends: alpha\nPre-Depends: zlib"));
+    CHECK(pk_resolve(t, "tool", &cap, &sum) == AI_OK && sum.resolved_count == 3);
+    const char *z = strstr(cap, "1. zlib"), *a = strstr(cap, "2. alpha"), *r = strstr(cap, "3. tool");
+    CHECK(z && a && r); /* Pre-Depends first even though Depends is listed first */
+    CHECK(strstr(cap, "Dependency Order for tool") != NULL && strstr(cap, "Install order") == NULL);
+    free(cap);
+    free(t);
+    t = cat(vstanza("alpha", "1", "all", ""), vstanza("tool", "1", "all", "Pre-Depends: ghost | alpha (>= 1), alpha"));
+    CHECK(pk_resolve(t, "tool", NULL, &sum) == AI_OK && sum.resolved_count == 2);
+    free(t);
+    t = vstanza("tool", "1", "all", "Pre-Depends: ghost");
+    CHECK(pk_resolve(t, "tool", NULL, &sum) == AI_ERR_MISSING_DEP && strstr(sum.detail, "tool needs ghost") != NULL);
+    CHECK(pk_status(t) == AI_OK); /* only reachable packages are resolved */
+    free(t);
+    t = cat(vstanza("aa", "1", "all", "Pre-Depends: bb"), vstanza("bb", "1", "all", "Depends: aa"));
+    CHECK(pk_resolve(t, "aa", NULL, &sum) == AI_ERR_CYCLE && strstr(sum.detail, "aa -> bb -> aa") != NULL);
+    free(t);
+    const char *bad[] = { "Pre-Depends: ", "Pre-Depends: base,", "Pre-Depends: Base", "Pre-Depends: a" };
+    for (size_t i = 0; i < 4; ++i) {
+        t = vstanza("tool", "1", "all", bad[i]);
+        CHECK(pk_status(t) == AI_ERR_BAD_DEPENDS);
+        free(t);
+    }
+    t = vstanza("tool", "1", "all", "Pre-Depends: x1\nPre-Depends: x2");
+    CHECK(pk_status(t) == AI_ERR_DUPLICATE_FIELD);
+    free(t);
+}
+
+static void test_multi_version(void) {
+    ai_summary_t sum;
+    char *t = cat(vstanza("libx", "1.0", "all", ""), vstanza("libx", "2.0", "all", ""));
+    CHECK(pk(t, NULL, NULL, &sum) == AI_OK && sum.package_count == 2);
+    free(t);
+    t = cat(vstanza("libx", "1.0", "all", ""), vstanza("libx", "1.0", "iphoneos-arm64", "")); /* arch differs */
+    CHECK(pk_status(t) == AI_OK);
+    free(t);
+    t = cat(cat(vstanza("libx", "1.0", "all", ""), vstanza("libx", "2.0", "all", "")), vstanza("libx", "1.0", "all", ""));
+    CHECK(pk(t, NULL, NULL, &sum) == AI_ERR_DUPLICATE_PACKAGE); /* exact repeat, not adjacent */
+    CHECK(strstr(sum.detail, "libx 1.0") != NULL);
+    free(t);
+    /* --resolve uses the LAST stanza of a name */
+    char *extra = vstanza("extra", "1", "all", "");
+    t = cat(cat(cat(vstanza("libx", "1.0", "all", "Depends: extra"), vstanza("libx", "2.0", "all", "")), extra),
+            vstanza("top", "1", "all", "Depends: libx"));
+    char *cap;
+    CHECK(pk_resolve(t, "top", &cap, &sum) == AI_OK && sum.resolved_count == 2); /* libx 2.0 has no deps */
+    CHECK(strstr(cap, "libx 2.0") != NULL && strstr(cap, "libx 1.0") == NULL && strstr(cap, "extra") == NULL);
+    free(cap);
+    free(t);
+    t = cat(cat(vstanza("libx", "2.0", "all", ""), vstanza("libx", "1.0", "all", "Depends: extra")),
+            cat(vstanza("extra", "1", "all", ""), vstanza("top", "1", "all", "Depends: libx")));
+    CHECK(pk_resolve(t, "top", &cap, &sum) == AI_OK && sum.resolved_count == 3); /* last stanza (1.0) wins */
+    CHECK(strstr(cap, "libx 1.0") != NULL && strstr(cap, "extra") != NULL);
+    free(cap);
+    CHECK(pk_resolve(t, "libx", NULL, &sum) == AI_OK && sum.resolved_count == 2);
+    free(t);
+}
+
+static void test_stanza_wide_duplicates(void) {
+    char *t = vstanza("tool", "1", "all", "Description: again"); /* Description never queried */
+    CHECK(pk_status(t) == AI_ERR_DUPLICATE_FIELD);
+    free(t);
+    t = vstanza("tool", "1", "all", "package: lower");
+    CHECK(pk_status(t) == AI_ERR_DUPLICATE_FIELD);
+    free(t);
+    t = vstanza("tool", "1", "all", "X-Custom: a\nx-custom: b");
+    CHECK(pk_status(t) == AI_ERR_DUPLICATE_FIELD);
+    free(t);
+    t = vstanza("tool", "1", "all", "X-Custom: a\nX-Other: b");
+    CHECK(pk_status(t) == AI_OK);
+    free(t);
+    CHECK(rl("Suite: s\nArchitectures: all\nComponents: main\nMD5Sum:\n x 1 a\nmd5sum:\n y 2 b\nSHA256:\n " HASH " 1 a\n", NULL,
+             NULL) == AI_ERR_DUPLICATE_FIELD);
+}
+
+static void test_strict_requires_maintainer_description(void) {
+    ai_options_t strict = { true, NULL };
+    ai_summary_t sum;
+    char *t = vstanza("tool", "1", "all", "");
+    CHECK(pk(t, &strict, NULL, NULL) == AI_OK);
+    char *m = strstr(t, "Maintainer");
+    m[0] = 'X';
+    CHECK(pk(t, &strict, NULL, &sum) == AI_ERR_MISSING_FIELD && strstr(sum.detail, "Maintainer") != NULL);
+    CHECK(pk_status(t) == AI_OK); /* only enforced with --strict-rootless */
+    free(t);
+    t = vstanza("tool", "1", "all", "");
+    strstr(t, "Description")[0] = 'X';
+    CHECK(pk(t, &strict, NULL, &sum) == AI_ERR_MISSING_FIELD && strstr(sum.detail, "Description") != NULL);
+    CHECK(pk_status(t) == AI_OK);
+    free(t);
+    t = strdup("Package: tool\nVersion: 1\nArchitecture: all\nFilename: a/b\nSize: 1\nSHA256: " HASH
+               "\nMaintainer: T <t@example.invalid>\nDescription:\n");
+    CHECK(pk(t, &strict, NULL, &sum) == AI_ERR_MISSING_FIELD && strstr(sum.detail, "Description") != NULL);
+    free(t);
+    t = strdup("Package: tool\nVersion: 1\nArchitecture: all\nFilename: a/b\nSize: 1\nSHA256: " HASH
+               "\nMaintainer: T <t@example.invalid>\nDescription: synopsis\n long text\n");
+    CHECK(pk(t, &strict, NULL, NULL) == AI_OK); /* multi-line Description is fine */
+    free(t);
+}
+
 /* ---------- Files ---------- */
 
 static char *write_tmp(const char *data, size_t len) {
@@ -613,7 +827,7 @@ static void test_too_large(void) {
 }
 
 static void test_status_strings(void) {
-    for (int i = 0; i <= AI_ERR_BAD_ENVELOPE; ++i) {
+    for (int i = 0; i <= AI_ERR_DUPLICATE_ENTRY; ++i) {
         const char *s = ai_status_string((ai_status_t)i);
         CHECK(s != NULL && s[0] != '\0' && strcmp(s, "unknown error") != 0);
     }
@@ -644,6 +858,12 @@ int main(void) {
     RUN(test_release_bad_entries);
     RUN(test_release_missing_fields);
     RUN(test_release_escape_output);
+    RUN(test_release_duplicate_paths);
+    RUN(test_armor_hardening);
+    RUN(test_pre_depends);
+    RUN(test_multi_version);
+    RUN(test_stanza_wide_duplicates);
+    RUN(test_strict_requires_maintainer_description);
     RUN(test_files);
     RUN(test_non_regular_files);
     RUN(test_too_large);
