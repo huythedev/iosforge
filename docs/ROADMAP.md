@@ -1,7 +1,7 @@
 # iOSForge Roadmap
 
 Dependency-driven research and engineering roadmap oriented toward a **working jailbreak with Sileo** for:
-- **Device:** iPhone 15 Pro Max (`iPhone16,2`, `D84AP`) | **SoC:** Apple A17 Pro (`T8130`, ARM64e, SPTM/TXM) | **OS:** iOS 27.0 | **Release Build:** `24A437` (public release confirmed, **unsigned**; physical device **UNVERIFIED**)
+- **Device:** iPhone 15 Pro Max (`iPhone16,2`, `D84AP`) | **SoC:** Apple A17 Pro (`T8130`, ARM64e, SPTM/TXM) | **OS:** iOS 27.0 | **Build:** `24A437` (**Confirmed** on owner's device; **unsigned**)
 
 *Model/effort defaults follow the Token-Saving Policy in [AGENTS.md](../AGENTS.md) (Medium-first; escalate to High only for hard architecture/kernel/security tasks). Individual tasks are evaluated against technical evidence and applicable safety requirements.*
 
@@ -11,19 +11,20 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 
 - [x] **Foundation & Policies:** `README.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `CONTRIBUTING.md`, `SECURITY.md`, `docs/ARCHITECTURE.md`, `docs/decisions/0001-project-scope.md`, and `hotd0g/` relocation with attribution to `lostfnm`.
 - [x] **M2 Deliverable — `tools/macho-inspect/`:** Zero-dependency C11 Mach-O / Universal (Fat/Fat64) + `LC_CODE_SIGNATURE` SuperBlob / CodeDirectory / Entitlements XML inspector CLI; **170/170** macOS ASan/UBSan tests passing, verified against `otool` and `codesign`.
-- [x] **M0 Public Target Profile:** Recorded `iPhone16,2` / A17 Pro (`T8130`) / iOS 27.0 (`24A437`, unsigned) profile and open unknowns in `docs/research/m0-target-profile.md` (physical device build confirmation pending owner check).
+- [x] **M0 Target Profile:** Verified `iPhone16,2` / A17 Pro (`T8130`) / iOS 27.0 (`24A437`, unsigned; physical device build confirmed by owner) in `docs/research/m0-target-profile.md`.
 - [x] **M1 Existing Landscape:** Synthesized open-source ecosystem matrix (Procursus, Sileo, ElleKit, Dopamine, RootHide, palera1n), `hotd0g` assessment, and A17 Pro / iOS 27.0 blockers in `docs/research/m1-landscape.md`.
 - [x] **M3 XNU, ARM64e & Platform Security Architecture:** Documented XNU layers, ARM64e/PAC/FPAC, SPTM/TXM vs PPL, AMFI, SSV, and open-source divergence in `docs/research/m3-xnu-security-arch.md`.
 - [x] **M4 Kernel Vulnerability Intelligence & Compatibility Matrix:** Cataloged iOS 27.0.1–27.2.1 public advisories, researcher disclosures, and `T8130`/`24A437` compatibility gaps in `docs/research/m4-vuln-compatibility-matrix.md`.
 - [x] **M5 Feasibility & Blocker Assessment:** Completed Go/No-Go evaluation in `docs/research/m5-feasibility-assessment.md` (**NO-GO** for on-device integration due to P0 blockers + unsigned firmware; **GO** for modular offline M7–M9 engineering).
 - [x] **M7 Offline Bootstrap Architecture:** Documented Procursus rootless `/var/jb` layout, core `base→dpkg→apt→sileo` dependency graph, and APT/dpkg metadata contract in `docs/research/m7-bootstrap-arch.md`.
-- [x] **M8 Offline Tooling (`tools/deb-inspect/`):** Built zero-dependency C11 read-only `.deb` archive & `control` metadata validator CLI passing **174/174** macOS ASan/UBSan tests (single-reviewer audit completed by ChatGPT `GPT-6.2 Sol`; P1 rootless policy polish queued).
+- [x] **M8 Offline Tooling (`tools/deb-inspect/`):** Built zero-dependency C11 read-only `.deb` archive & `control` metadata validator CLI with `--strict-rootless` policy mode; passed ChatGPT review & **311/311** macOS ASan/UBSan tests.
 - [x] **M9 Sileo Offline Compatibility Audit:** Documented `Sileo/Sileo` SwiftPM/UIKit stack, Xcode 27 / Swift 6.4 risks, `giveMeRoot` IPC boundary, BSD 4-Clause license terms, and offline vs. on-device matrix in `docs/research/m9-sileo-compat.md`.
-- [x] **M8/M9 Offline Tooling (`tools/apt-inspect/`):** Built zero-dependency C11 read-only APT `Packages` / `Release` / `InRelease` validator & deterministic dependency/cycle resolver passing **27 tests / 210 checks** on macOS ASan/UBSan.
+- [x] **M8/M9 Offline Tooling (`tools/apt-inspect/`):** Built zero-dependency C11 read-only APT `Packages` / `Release` / `InRelease` validator & deterministic dependency/cycle resolver (`Pre-Depends`, multi-version, `a | b`, hardened clearsign armor); passed ChatGPT review & **33 tests / 269 checks** on macOS ASan/UBSan.
+- [x] **M10 Recovery & Release Checklist (Baseline):** Documented unsigned-firmware (`24A437`) safety rules, offline QA gates, license compliance checklist, and M5 P0 on-device release blockers in `docs/research/m10-recovery-checklist.md`.
 
 ---
 
-## M0 — Target Verification *(Public Profile Done; Physical Device Check Pending)*
+## M0 — Target Verification *(Completed)*
 - **Objective:** Verify exact target hardware/firmware identity (`iPhone16,2`, A17 Pro, iOS 27.0, build `24A437` — currently **UNVERIFIED**) and corresponding Darwin/XNU kernel version.
 - **Jailbreak Contribution:** Establishes ground-truth target parameters so no downstream compatibility or architecture decision rests on wrong firmware/SoC assumptions.
 - **Prerequisites:** Repository foundation ready.
@@ -131,7 +132,7 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 - **Agent Assignment:** Claude (`Sonnet 5.5`, Medium) + Gemini (`Gemini 4 Neon`, Medium).
 - **Estimated Time:** 2–4 weeks.
 
-## M9 — Sileo & Package Ecosystem Integration *(Offline Audit & `tools/apt-inspect` Done; Review/Polish Next)*
+## M9 — Sileo & Package Ecosystem Integration *(Offline Audit & `tools/apt-inspect` Verified; On-Device Gated by M5 P0)*
 - **Objective:** Integrate Sileo package manager architecture, Debian repository metadata handling (`Packages`, `Release`, `InRelease`), package install/remove workflows, and tweak ecosystem compatibility.
 - **Jailbreak Contribution:** Delivers the user-facing Sileo package manager and ecosystem layer of the final jailbreak objective.
 - **Prerequisites:** M2, M8.
@@ -143,7 +144,7 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 - **Agent Assignment:** Claude (`Sonnet 5.5`, Medium) + ChatGPT (`GPT-6.2 Sol`, Medium).
 - **Estimated Time:** 2–4 weeks.
 
-## M10 — Stability, Recovery, Compatibility & Release Documentation
+## M10 — Stability, Recovery, Compatibility & Release Documentation *(Offline Checklist Ready; On-Device Gated by M5 P0)*
 - **Objective:** Validate stability, recovery paths, device-specific compatibility for `iPhone16,2` / iOS 27.0, and publish clean, reproducible documentation.
 - **Jailbreak Contribution:** Ensures the final environment and all open-source components are reliable, safe to recover, and accurately documented.
 - **Prerequisites:** M6–M9.

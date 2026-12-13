@@ -26,7 +26,7 @@ During initial repository inspection, `huythedev/iosforge` was found to inherit 
 - Preserves `hotd0g/` history, attribution, and licensing boundaries cleanly.
 
 ### Trade-offs & Open Questions
-- **Target build verification:** Build `24A437` and its exact Darwin/XNU kernel version remain **UNVERIFIED** until M0 completes.
-- **Root license selection:** `hotd0g/` remains GPLv3 (`hotd0g/LICENSE`); owner must select the root license for original iOSForge code.
+- **Target build verification:** Owner confirmed physical `iPhone16,2` is on `24A437` (`docs/research/m0-target-profile.md`); exact `T8130` kernel string and manifest hashes remain tracked as M0 unknowns.
+- **Root license:** Original iOSForge code and documentation are licensed under **MIT** (`LICENSE`); `hotd0g/` remains separately governed by **GPLv3** (`hotd0g/LICENSE`).
 - **Upstream remote (`upstream`):** Local git config still points `upstream` to `lostfnm/hotd0g.git`; owner should decide whether to keep or remove it.
 - **Per-task safety evaluation:** Individual future tasks remain subject to device safety rules (`SECURITY.md`) and applicable AI tool safety limitations, which must be reported transparently per task rather than by misrepresenting the project's overall goal.

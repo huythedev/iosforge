@@ -21,12 +21,12 @@ iosforge/
 │   │   ├── Makefile
 │   │   ├── README.md
 │   │   ├── src/               # apt_parser.h, apt_parser.c, main.c
-│   │   └── tests/             # test_apt_inspect.c (27 tests / 210 checks, ASan/UBSan)
+│   │   └── tests/             # test_apt_inspect.c (33 tests / 269 checks, ASan/UBSan)
 │   ├── deb-inspect/           # C11 read-only Debian .deb archive & control validator
 │   │   ├── Makefile
 │   │   ├── README.md
 │   │   ├── src/               # deb_parser.h, deb_parser.c, main.c
-│   │   └── tests/             # test_deb_inspect.c (174 unit tests, ASan/UBSan)
+│   │   └── tests/             # test_deb_inspect.c (311 unit tests, ASan/UBSan)
 │   └── macho-inspect/         # C11 read-only Mach-O / Universal (Fat) CLI inspector
 │       ├── Makefile
 │       ├── README.md
@@ -54,11 +54,11 @@ iosforge/
 
 ### `tools/apt-inspect` (APT Repository Validator & Offline Dependency Resolver CLI)
 - Zero-dependency C11 read-only validator for Debian/Sileo `Packages`, `Release`, and clearsigned `InRelease` metadata (SHA-256 format, size, safe relative paths, `--strict-rootless`), plus deterministic offline topological dependency & cycle resolver.
-- Two-pass validation-before-output architecture with `O_NONBLOCK` file opening, 32 MiB cap, terminal escape sanitization, and 210 ASan/UBSan test checks.
+- Two-pass validation-before-output architecture with `O_NONBLOCK` file opening, 32 MiB cap, terminal escape sanitization, duplicate-entry rejection, hardened clearsign armor, `Pre-Depends` + multi-version + `a | b` resolution, and 269 ASan/UBSan test checks.
 
 ### `tools/deb-inspect` (Debian `.deb` Archive & Control Validator CLI)
 - Zero-dependency C11 read-only validator for Debian `.deb` (`ar` container, `debian-binary`, `control.tar*`, `data.tar*`), uncompressed USTAR `control.tar` path-traversal checks, and Debian `control` metadata parsing.
-- Two-pass validation-before-output architecture with `O_NONBLOCK` file opening, 64 MiB cap, terminal escape sanitization, and 174 ASan/UBSan unit tests.
+- Two-pass validation-before-output architecture with `O_NONBLOCK` file opening, 64 MiB cap, terminal escape sanitization, `--strict-rootless` policy enforcement (`iphoneos-arm64`/`all`, `./var/jb/` payload check, exit code `3` on compressed members), and 311 ASan/UBSan unit tests.
 
 ### `tools/macho-inspect` (Mach-O Binary Inspector CLI)
 - Zero-dependency C11 read-only parser and CLI for 64-bit Mach-O, Universal (Fat/Fat64), and `LC_CODE_SIGNATURE` SuperBlob (CodeDirectory + Entitlements XML via `--entitlements`).
