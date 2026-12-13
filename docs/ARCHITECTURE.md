@@ -17,6 +17,11 @@ iosforge/
 │   └── decisions/
 │       └── 0001-project-scope.md
 ├── tools/
+│   ├── apt-inspect/           # C11 read-only APT Packages/Release validator & dep resolver
+│   │   ├── Makefile
+│   │   ├── README.md
+│   │   ├── src/               # apt_parser.h, apt_parser.c, main.c
+│   │   └── tests/             # test_apt_inspect.c (27 tests / 210 checks, ASan/UBSan)
 │   ├── deb-inspect/           # C11 read-only Debian .deb archive & control validator
 │   │   ├── Makefile
 │   │   ├── README.md
@@ -46,6 +51,10 @@ iosforge/
 ### Governance & Documentation Layer (iOSForge Foundation)
 - Defines project scope, beginner-friendly learning practices, multi-agent coordination (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`), Git hygiene (`CONTRIBUTING.md`), and security boundaries (`SECURITY.md`).
 - Maintains lightweight Architecture Decision Records under `docs/decisions/`.
+
+### `tools/apt-inspect` (APT Repository Validator & Offline Dependency Resolver CLI)
+- Zero-dependency C11 read-only validator for Debian/Sileo `Packages`, `Release`, and clearsigned `InRelease` metadata (SHA-256 format, size, safe relative paths, `--strict-rootless`), plus deterministic offline topological dependency & cycle resolver.
+- Two-pass validation-before-output architecture with `O_NONBLOCK` file opening, 32 MiB cap, terminal escape sanitization, and 210 ASan/UBSan test checks.
 
 ### `tools/deb-inspect` (Debian `.deb` Archive & Control Validator CLI)
 - Zero-dependency C11 read-only validator for Debian `.deb` (`ar` container, `debian-binary`, `control.tar*`, `data.tar*`), uncompressed USTAR `control.tar` path-traversal checks, and Debian `control` metadata parsing.

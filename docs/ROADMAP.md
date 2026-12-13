@@ -17,7 +17,9 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 - [x] **M4 Kernel Vulnerability Intelligence & Compatibility Matrix:** Cataloged iOS 27.0.1–27.2.1 public advisories, researcher disclosures, and `T8130`/`24A437` compatibility gaps in `docs/research/m4-vuln-compatibility-matrix.md`.
 - [x] **M5 Feasibility & Blocker Assessment:** Completed Go/No-Go evaluation in `docs/research/m5-feasibility-assessment.md` (**NO-GO** for on-device integration due to P0 blockers + unsigned firmware; **GO** for modular offline M7–M9 engineering).
 - [x] **M7 Offline Bootstrap Architecture:** Documented Procursus rootless `/var/jb` layout, core `base→dpkg→apt→sileo` dependency graph, and APT/dpkg metadata contract in `docs/research/m7-bootstrap-arch.md`.
-- [x] **M8 Offline Tooling (`tools/deb-inspect/`):** Built zero-dependency C11 read-only `.deb` archive & `control` metadata validator CLI passing **174/174** macOS ASan/UBSan tests.
+- [x] **M8 Offline Tooling (`tools/deb-inspect/`):** Built zero-dependency C11 read-only `.deb` archive & `control` metadata validator CLI passing **174/174** macOS ASan/UBSan tests (single-reviewer audit completed by ChatGPT `GPT-6.2 Sol`; P1 rootless policy polish queued).
+- [x] **M9 Sileo Offline Compatibility Audit:** Documented `Sileo/Sileo` SwiftPM/UIKit stack, Xcode 27 / Swift 6.4 risks, `giveMeRoot` IPC boundary, BSD 4-Clause license terms, and offline vs. on-device matrix in `docs/research/m9-sileo-compat.md`.
+- [x] **M8/M9 Offline Tooling (`tools/apt-inspect/`):** Built zero-dependency C11 read-only APT `Packages` / `Release` / `InRelease` validator & deterministic dependency/cycle resolver passing **27 tests / 210 checks** on macOS ASan/UBSan.
 
 ---
 
@@ -129,7 +131,7 @@ Dependency-driven research and engineering roadmap oriented toward a **working j
 - **Agent Assignment:** Claude (`Sonnet 5.5`, Medium) + Gemini (`Gemini 4 Neon`, Medium).
 - **Estimated Time:** 2–4 weeks.
 
-## M9 — Sileo & Package Ecosystem Integration
+## M9 — Sileo & Package Ecosystem Integration *(Offline Audit & `tools/apt-inspect` Done; Review/Polish Next)*
 - **Objective:** Integrate Sileo package manager architecture, Debian repository metadata handling (`Packages`, `Release`, `InRelease`), package install/remove workflows, and tweak ecosystem compatibility.
 - **Jailbreak Contribution:** Delivers the user-facing Sileo package manager and ecosystem layer of the final jailbreak objective.
 - **Prerequisites:** M2, M8.
