@@ -20,12 +20,14 @@ typedef enum {
     DI_ERR_UNEXPECTED_MEMBER = 10, /* unknown member name or members out of order */
     DI_ERR_BAD_TAR = 11,           /* bad USTAR header, checksum, size or unsupported entry */
     DI_ERR_UNSAFE_PATH = 12,       /* "..", absolute path, NUL in path, link or device entry */
-    DI_ERR_BAD_CONTROL = 13        /* control file missing, too large or malformed */
+    DI_ERR_BAD_CONTROL = 13,       /* control file missing, too large or malformed */
+    DI_ERR_INCOMPLETE = 14         /* --strict-rootless: compressed member(s) could not be inspected */
 } di_status_t;
 
 typedef struct {
     bool show_members; /* ar member table */
     bool show_control; /* parsed control fields */
+    bool strict_rootless; /* rootless policy: Architecture, payload under var/jb; needs uncompressed tars */
 } di_options_t;
 
 typedef enum {
@@ -41,6 +43,7 @@ typedef struct {
     di_compression_t data_compression;
     bool control_parsed;              /* true only for an uncompressed control.tar */
     size_t control_entry_count;       /* tar entries in control.tar (0 if compressed) */
+    size_t data_entry_count;          /* data.tar entries checked (--strict-rootless, uncompressed only) */
     size_t control_field_count;       /* fields in the control file (0 if not parsed) */
 } di_summary_t;
 
@@ -58,6 +61,8 @@ const char *di_status_string(di_status_t status);
  * - `summary` may be NULL. It is zeroed on entry and only filled on DI_OK.
  * - Compressed control.tar.{gz,xz,zst} / data.tar.* members are only checked
  *   for ar framing and the compression magic bytes; they are never decompressed.
+ *   With opts->strict_rootless such a package returns DI_ERR_INCOMPLETE (after
+ *   everything checkable passed), never DI_OK, so partial inspection is not an approval.
  */
 di_status_t di_inspect_buffer(const uint8_t *buf,
                               size_t len,

@@ -52,6 +52,7 @@ typedef struct {
     size_t member_count;
     bool control_parsed;
     size_t tar_entries;
+    size_t data_entries; /* payload entries scanned under --strict-rootless */
     di_control_t control;
 } di_info_t;
 
@@ -92,9 +93,11 @@ const char *di_status_string(di_status_t status) {
         case DI_ERR_BAD_TAR:
             return "malformed or unsupported control.tar (USTAR) structure";
         case DI_ERR_UNSAFE_PATH:
-            return "unsafe tar entry (path traversal, absolute path, NUL, link or device)";
+            return "unsafe tar entry (path traversal, absolute path, NUL, link, device, or path outside var/jb)";
         case DI_ERR_BAD_CONTROL:
-            return "control file missing or malformed";
+            return "control file missing or malformed, or architecture not allowed by --strict-rootless";
+        case DI_ERR_INCOMPLETE:
+            return "--strict-rootless could not inspect compressed control.tar/data.tar (incomplete, not approved)";
         default:
             return "unknown error";
     }
@@ -355,7 +358,7 @@ static di_status_t di_parse_ar(const uint8_t *buf, size_t len, di_info_t *info) 
     return info->member_count == DI_MEMBER_COUNT ? DI_OK : DI_ERR_MISSING_MEMBER;
 }
 
-/* ---------- control.tar (USTAR) ---------- */
+/* ---------- tar (USTAR) ---------- */
 
 /* Rejects empty, absolute and ".."-containing paths. */
 static bool di_path_safe(const char *p, size_t n) {
@@ -372,6 +375,32 @@ static bool di_path_safe(const char *p, size_t n) {
         }
     }
     return true;
+}
+
+/* Drops empty and "." components ("./a//b/" -> "a/b"). `out` needs n + 1 bytes. */
+static size_t di_path_normalize(const char *in, size_t n, char *out) {
+    size_t o = 0;
+    size_t i = 0;
+    while (i < n) {
+        while (i < n && in[i] == '/') {
+            ++i;
+        }
+        size_t s = i;
+        while (i < n && in[i] != '/') {
+            ++i;
+        }
+        size_t l = i - s;
+        if (l == 0 || (l == 1 && in[s] == '.')) {
+            continue;
+        }
+        if (o != 0) {
+            out[o++] = '/';
+        }
+        memcpy(out + o, in + s, l);
+        o += l;
+    }
+    out[o] = '\0';
+    return o;
 }
 
 /*
@@ -391,13 +420,154 @@ static bool di_tar_text(const uint8_t *f, size_t n, char *dst, size_t *dst_len) 
     return true;
 }
 
+typedef struct {
+    char path[100 + 1 + 155 + 1]; /* normalized */
+    size_t path_len;
+    char link[100 + 1];           /* raw link target (types '1' and '2') */
+    size_t link_len;
+    uint8_t type;
+    uint64_t size;
+} di_tar_entry_t;
+
+/* Validates one 512-byte header block and decodes it. */
+static di_status_t di_tar_header(const uint8_t *b, di_tar_entry_t *e) {
+    /* Header checksum: byte sum with the 8 checksum bytes counted as spaces. */
+    uint64_t stored = 0;
+    uint32_t sum = 0;
+    for (size_t i = 0; i < DI_TAR_BLOCK; ++i) {
+        sum += (i >= 148U && i < 156U) ? 0x20U : b[i];
+    }
+    if (!di_parse_octal(b + 148, 8, &stored) || stored != sum) {
+        return DI_ERR_BAD_TAR;
+    }
+    /* magic[6] + version[2]: POSIX "ustar\0" "00" or GNU "ustar  \0". */
+    if (memcmp(b + 257, "ustar\0" "00", 8) != 0 && memcmp(b + 257, "ustar  \0", 8) != 0) {
+        return DI_ERR_BAD_TAR;
+    }
+
+    char raw[100 + 1 + 155 + 1];
+    size_t rlen = 0;
+    /* Only POSIX ustar uses the prefix field; GNU format reuses it for other data. */
+    if (b[262] == '\0' && b[345] != '\0') {
+        if (!di_tar_text(b + 345, 155, raw, &rlen)) {
+            return DI_ERR_UNSAFE_PATH;
+        }
+        raw[rlen++] = '/';
+    }
+    if (!di_tar_text(b, 100, raw, &rlen) || !di_path_safe(raw, rlen)) {
+        return DI_ERR_UNSAFE_PATH;
+    }
+    e->path_len = di_path_normalize(raw, rlen, e->path);
+
+    if (!di_parse_octal(b + 124, 12, &e->size)) {
+        return DI_ERR_BAD_TAR;
+    }
+    e->type = b[156];
+    e->link_len = 0;
+    e->link[0] = '\0';
+    switch (e->type) {
+        case '0':
+        case '\0':
+        case '5':
+            break;
+        case '1':
+        case '2':
+            if (!di_tar_text(b + 157, 100, e->link, &e->link_len)) {
+                return DI_ERR_UNSAFE_PATH;
+            }
+            e->link[e->link_len] = '\0';
+            break;
+        case '3':
+        case '4':
+        case '6':
+            return DI_ERR_UNSAFE_PATH; /* devices, FIFO */
+        default:
+            return DI_ERR_BAD_TAR; /* pax/GNU long-name extensions etc. are not supported */
+    }
+    if (e->path_len == 0 && e->type != '5') {
+        return DI_ERR_UNSAFE_PATH; /* "." as a file or link */
+    }
+    if (e->type != '0' && e->type != '\0' && e->size != 0) {
+        return DI_ERR_BAD_TAR; /* directories and links carry no data */
+    }
+    return DI_OK;
+}
+
+/* True if `s` (normalized, no "..") is `prefix` itself or lies below it. */
+static bool di_under(const char *s, size_t sl, const char *prefix) {
+    size_t pl = strlen(prefix);
+    return sl >= pl && memcmp(s, prefix, pl) == 0 && (sl == pl || s[pl] == '/');
+}
+
+/*
+ * Resolves a symlink target as the package manager would see it and requires it
+ * to stay under var/jb at every step. Relative targets start in the link's directory.
+ */
+static bool di_symlink_ok(const char *path, size_t pl, const char *t, size_t tl) {
+    enum { MAX_DEPTH = 64 };
+    size_t depth = 0;
+    if (tl == 0) {
+        return false;
+    }
+    for (int pass = (t[0] == '/') ? 1 : 0; pass < 2; ++pass) {
+        const char *s = pass == 0 ? path : t;
+        size_t n = pass == 0 ? pl : tl;
+        size_t i = 0;
+        while (i < n) {
+            while (i < n && s[i] == '/') {
+                ++i;
+            }
+            size_t st = i;
+            while (i < n && s[i] != '/') {
+                ++i;
+            }
+            size_t l = i - st;
+            if (l == 0 || (l == 1 && s[st] == '.')) {
+                continue;
+            }
+            if (l == 2 && s[st] == '.' && s[st + 1] == '.') {
+                if (depth <= 2) {
+                    return false;
+                }
+                --depth;
+                continue;
+            }
+            if (depth >= MAX_DEPTH) {
+                return false;
+            }
+            if ((depth == 0 && !(l == 3 && memcmp(s + st, "var", 3) == 0)) ||
+                (depth == 1 && !(l == 2 && memcmp(s + st, "jb", 2) == 0))) {
+                return false;
+            }
+            ++depth;
+        }
+        if (pass == 0) {
+            if (depth < 2) {
+                return false;
+            }
+            --depth; /* start from the link's directory */
+        }
+    }
+    return depth >= 2;
+}
+
 static di_status_t di_parse_control_file(const char *s, size_t n, di_control_t *c);
 
-static di_status_t di_parse_control_tar(const uint8_t *tar, size_t len, di_info_t *info) {
+typedef enum { DI_SCAN_CONTROL, DI_SCAN_PAYLOAD } di_scan_t;
+
+/*
+ * Walks a whole uncompressed tar. DI_SCAN_CONTROL: no links, no duplicate or
+ * file/directory-colliding paths, finds and parses ./control.
+ * DI_SCAN_PAYLOAD (--strict-rootless): every path and link target stays under var/jb.
+ */
+static di_status_t di_tar_scan(const uint8_t *tar, size_t len, di_scan_t mode, di_info_t *info) {
     size_t pos = 0;
+    size_t entries = 0;
     bool found = false;
     const uint8_t *ctl = NULL;
     size_t ctl_len = 0;
+    char pool[16384]; /* normalized paths seen so far: kind byte, path, NUL */
+    size_t used = 0;
 
     for (;;) {
         if (!di_range_valid(len, pos, DI_TAR_BLOCK)) {
@@ -405,82 +575,89 @@ static di_status_t di_parse_control_tar(const uint8_t *tar, size_t len, di_info_
         }
         const uint8_t *b = tar + pos;
         if (di_all_zero(b, DI_TAR_BLOCK)) {
+            if (!di_range_valid(len, pos, 2U * DI_TAR_BLOCK)) {
+                return DI_ERR_TRUNCATED; /* two zero blocks are required */
+            }
             if (!di_all_zero(tar + pos, len - pos)) {
                 return DI_ERR_BAD_TAR; /* data after the end marker */
             }
             break;
         }
-        if (info->tar_entries >= DI_MAX_TAR_ENTRIES) {
+        if (mode == DI_SCAN_CONTROL && entries >= DI_MAX_TAR_ENTRIES) {
             return DI_ERR_BAD_TAR;
         }
-        ++info->tar_entries;
+        ++entries;
 
-        /* Header checksum: byte sum with the 8 checksum bytes counted as spaces. */
-        uint64_t stored = 0;
-        uint32_t sum = 0;
-        for (size_t i = 0; i < DI_TAR_BLOCK; ++i) {
-            sum += (i >= 148U && i < 156U) ? 0x20U : b[i];
+        di_tar_entry_t e;
+        di_status_t st = di_tar_header(b, &e);
+        if (st != DI_OK) {
+            return st;
         }
-        if (!di_parse_octal(b + 148, 8, &stored) || stored != sum) {
-            return DI_ERR_BAD_TAR;
-        }
-        if (memcmp(b + 257, "ustar", 5) != 0) {
-            return DI_ERR_BAD_TAR;
-        }
-
-        char path[100 + 1 + 155 + 1];
-        size_t plen = 0;
-        /* Only POSIX ustar ("ustar\0") uses the prefix field; GNU "ustar  " reuses it. */
-        if (b[262] == '\0' && b[345] != '\0') {
-            if (!di_tar_text(b + 345, 155, path, &plen)) {
-                return DI_ERR_UNSAFE_PATH;
-            }
-            path[plen++] = '/';
-        }
-        if (!di_tar_text(b, 100, path, &plen)) {
-            return DI_ERR_UNSAFE_PATH;
-        }
-        path[plen] = '\0';
-        if (!di_path_safe(path, plen)) {
-            return DI_ERR_UNSAFE_PATH;
-        }
-
-        uint64_t size = 0;
-        if (!di_parse_octal(b + 124, 12, &size)) {
-            return DI_ERR_BAD_TAR;
-        }
-        uint8_t type = b[156];
-        bool is_file = (type == '0' || type == '\0');
-        if (type == '1' || type == '2' || type == '3' || type == '4' || type == '6') {
-            return DI_ERR_UNSAFE_PATH; /* hard/symbolic link, device, FIFO */
-        }
-        if (!is_file && type != '5') {
-            return DI_ERR_BAD_TAR; /* pax/GNU long-name extensions etc. are not supported */
-        }
-        if (type == '5' && size != 0) {
-            return DI_ERR_BAD_TAR;
-        }
+        bool is_file = (e.type == '0' || e.type == '\0');
 
         size_t body = pos + DI_TAR_BLOCK;
-        if (size > (uint64_t)SIZE_MAX - (DI_TAR_BLOCK - 1U)) {
+        if (e.size > (uint64_t)SIZE_MAX - (DI_TAR_BLOCK - 1U)) {
             return DI_ERR_TRUNCATED;
         }
-        size_t padded = ((size_t)size + (DI_TAR_BLOCK - 1U)) & ~(size_t)(DI_TAR_BLOCK - 1U);
+        size_t padded = ((size_t)e.size + (DI_TAR_BLOCK - 1U)) & ~(size_t)(DI_TAR_BLOCK - 1U);
         if (!di_range_valid(len, body, padded)) {
             return DI_ERR_TRUNCATED;
         }
 
-        if (is_file && (strcmp(path, "control") == 0 || strcmp(path, "./control") == 0)) {
-            if (found) {
-                return DI_ERR_BAD_TAR; /* duplicate control */
+        if (mode == DI_SCAN_CONTROL) {
+            if (e.type == '1' || e.type == '2') {
+                return DI_ERR_UNSAFE_PATH;
             }
-            found = true;
-            ctl = tar + body;
-            ctl_len = (size_t)size;
+            char kind = (e.type == '5') ? 'd' : 'f';
+            for (size_t o = 0; o < used;) {
+                const char *ep = pool + o + 1;
+                size_t el = strlen(ep);
+                bool same = el == e.path_len && memcmp(ep, e.path, el) == 0;
+                bool old_is_parent = pool[o] == 'f' && di_under(e.path, e.path_len, ep) && e.path_len > el;
+                bool new_is_parent = kind == 'f' && di_under(ep, el, e.path) && el > e.path_len;
+                if (same || old_is_parent || new_is_parent) {
+                    return DI_ERR_BAD_TAR; /* duplicate or file/directory collision */
+                }
+                o += el + 2U;
+            }
+            if (used + e.path_len + 2U > sizeof(pool)) {
+                return DI_ERR_BAD_TAR;
+            }
+            pool[used] = kind;
+            memcpy(pool + used + 1U, e.path, e.path_len + 1U);
+            used += e.path_len + 2U;
+
+            if (is_file && strcmp(e.path, "control") == 0) {
+                found = true; /* a second one is caught as a duplicate above */
+                ctl = tar + body;
+                ctl_len = (size_t)e.size;
+            }
+        } else {
+            bool ancestor_dir = e.type == '5' && (e.path_len == 0 || strcmp(e.path, "var") == 0 ||
+                                                   strcmp(e.path, "var/jb") == 0);
+            if (!ancestor_dir && !(e.path_len > 7U && memcmp(e.path, "var/jb/", 7) == 0)) {
+                return DI_ERR_UNSAFE_PATH;
+            }
+            if (e.type == '2' && !di_symlink_ok(e.path, e.path_len, e.link, e.link_len)) {
+                return DI_ERR_UNSAFE_PATH;
+            }
+            if (e.type == '1') { /* hard link target is a path from the archive root */
+                char norm[sizeof(e.link)];
+                size_t nl = di_path_normalize(e.link, e.link_len, norm);
+                if (e.link_len == 0 || !di_path_safe(e.link, e.link_len) || nl <= 7U ||
+                    !di_under(norm, nl, "var/jb")) {
+                    return DI_ERR_UNSAFE_PATH;
+                }
+            }
         }
         pos = body + padded;
     }
 
+    if (mode == DI_SCAN_PAYLOAD) {
+        info->data_entries = entries;
+        return DI_OK;
+    }
+    info->tar_entries = entries;
     if (!found || ctl_len > DI_MAX_CONTROL_SIZE) {
         return DI_ERR_BAD_CONTROL;
     }
@@ -514,13 +691,42 @@ static bool di_package_name_ok(const char *s, size_t n) {
     return true;
 }
 
+/* [epoch:]upstream[-revision]: numeric epoch, upstream starts with a digit, revision non-empty. */
 static bool di_version_ok(const char *s, size_t n) {
-    if (n == 0 || s[0] < '0' || s[0] > '9') {
+    const char *colon = memchr(s, ':', n);
+    if (colon != NULL) {
+        size_t el = (size_t)(colon - s);
+        if (el == 0) {
+            return false;
+        }
+        for (size_t i = 0; i < el; ++i) {
+            if (s[i] < '0' || s[i] > '9') {
+                return false;
+            }
+        }
+        s = colon + 1;
+        n -= el + 1U;
+    }
+    size_t up_len = n;
+    for (size_t i = n; i > 0; --i) { /* revision starts after the LAST hyphen */
+        if (s[i - 1U] == '-') {
+            up_len = i - 1U;
+            if (i == n) {
+                return false; /* empty revision */
+            }
+            for (size_t k = i; k < n; ++k) {
+                if (!di_is_lower_alnum(di_lower(s[k])) && s[k] != '.' && s[k] != '+' && s[k] != '~') {
+                    return false;
+                }
+            }
+            break;
+        }
+    }
+    if (up_len == 0 || s[0] < '0' || s[0] > '9') {
         return false;
     }
-    for (size_t i = 0; i < n; ++i) {
-        bool alnum = di_is_lower_alnum(di_lower(s[i]));
-        if (!alnum && s[i] != '.' && s[i] != '+' && s[i] != '~' && s[i] != ':' && s[i] != '-') {
+    for (size_t i = 0; i < up_len; ++i) {
+        if (!di_is_lower_alnum(di_lower(s[i])) && s[i] != '.' && s[i] != '+' && s[i] != '~' && s[i] != '-') {
             return false;
         }
     }
@@ -609,12 +815,16 @@ static di_status_t di_parse_control_file(const char *s, size_t n, di_control_t *
     }
 
     static const char *const required[] = { "package", "version", "architecture",
-                                            "maintainer", "depends", "description" };
+                                            "maintainer", "description" };
     for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); ++i) {
         const di_field_t *f = di_find_field(c, required[i]);
         if (f == NULL || f->total_len == 0) {
             return DI_ERR_BAD_CONTROL;
         }
+    }
+    const di_field_t *dep = di_find_field(c, "depends"); /* optional: leaf packages have none */
+    if (dep != NULL && dep->total_len == 0) {
+        return DI_ERR_BAD_CONTROL;
     }
     const di_field_t *pkg = di_find_field(c, "package");
     const di_field_t *ver = di_find_field(c, "version");
@@ -629,7 +839,7 @@ static di_status_t di_parse_control_file(const char *s, size_t n, di_control_t *
 
 /* ---------- Validation and printing ---------- */
 
-static di_status_t di_validate(const uint8_t *buf, size_t len, di_info_t *info) {
+static di_status_t di_validate(const uint8_t *buf, size_t len, bool strict, di_info_t *info) {
     memset(info, 0, sizeof(*info));
     di_status_t st = di_parse_ar(buf, len, info);
     if (st != DI_OK) {
@@ -648,8 +858,29 @@ static di_status_t di_validate(const uint8_t *buf, size_t len, di_info_t *info) 
     }
 
     const di_member_t *ctl = &info->members[1];
+    const di_member_t *data = &info->members[2];
     if (ctl->comp == DI_COMP_NONE) {
-        return di_parse_control_tar(buf + ctl->data_off, ctl->size, info);
+        st = di_tar_scan(buf + ctl->data_off, ctl->size, DI_SCAN_CONTROL, info);
+        if (st != DI_OK) {
+            return st;
+        }
+        if (strict) {
+            const di_field_t *arch = di_find_field(&info->control, "architecture");
+            if (!((arch->total_len == 14U && memcmp(arch->value, "iphoneos-arm64", 14) == 0) ||
+                  (arch->total_len == 3U && memcmp(arch->value, "all", 3) == 0))) {
+                return DI_ERR_BAD_CONTROL;
+            }
+        }
+    }
+    if (strict && data->comp == DI_COMP_NONE) {
+        st = di_tar_scan(buf + data->data_off, data->size, DI_SCAN_PAYLOAD, info);
+        if (st != DI_OK) {
+            return st;
+        }
+    }
+    /* Everything checkable passed, but compressed members were not looked into. */
+    if (strict && (ctl->comp != DI_COMP_NONE || data->comp != DI_COMP_NONE)) {
+        return DI_ERR_INCOMPLETE;
     }
     return DI_OK;
 }
@@ -695,6 +926,9 @@ static void di_print_control(FILE *out, const di_info_t *info) {
             p = q;
         }
     }
+    if (di_find_field(&info->control, "depends") == NULL) {
+        fputs("  Depends: (none)\n", out);
+    }
 }
 
 di_status_t di_inspect_buffer(const uint8_t *buf,
@@ -713,7 +947,7 @@ di_status_t di_inspect_buffer(const uint8_t *buf,
     if (info == NULL) {
         return DI_ERR_IO;
     }
-    di_status_t st = di_validate(buf, len, info); /* pass 1: nothing printed */
+    di_status_t st = di_validate(buf, len, opts != NULL && opts->strict_rootless, info); /* pass 1: nothing printed */
     if (st != DI_OK) {
         free(info);
         return st;
@@ -728,6 +962,9 @@ di_status_t di_inspect_buffer(const uint8_t *buf,
             di_print_control(out, info);
         }
         fprintf(out, "Result: valid .deb structure (contents unverified, not decompressed)\n");
+        if (o.strict_rootless) {
+            fprintf(out, "Policy: strict-rootless satisfied (iphoneos-arm64/all, payload under var/jb)\n");
+        }
     }
     if (summary != NULL) {
         summary->member_count = info->member_count;
@@ -735,6 +972,7 @@ di_status_t di_inspect_buffer(const uint8_t *buf,
         summary->data_compression = info->members[2].comp;
         summary->control_parsed = info->control_parsed;
         summary->control_entry_count = info->tar_entries;
+        summary->data_entry_count = info->data_entries;
         summary->control_field_count = info->control_parsed ? info->control.count : 0;
     }
     free(info);

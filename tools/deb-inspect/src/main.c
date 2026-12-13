@@ -12,10 +12,13 @@ static void print_usage(FILE *stream, const char *prog) {
             "Options:\n"
             "  --members    Show only the ar member table\n"
             "  --control    Show only the parsed control fields (uncompressed control.tar only)\n"
+            "  --strict-rootless  Also require Architecture iphoneos-arm64 or all and every data.tar\n"
+            "               path/link under var/jb/. Compressed tars cannot be checked: exit 3\n"
             "  -h, --help   Show this help message\n"
             "  --           Stop reading options (use for paths that start with '-')\n"
             "\n"
-            "Exit codes: 0 valid, 1 usage or I/O error, 2 malformed .deb\n",
+            "Exit codes: 0 valid, 1 usage or I/O error, 2 malformed .deb,\n"
+            "            3 incomplete (--strict-rootless with compressed control/data tar)\n",
             prog);
 }
 
@@ -28,7 +31,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    di_options_t opts = { false, false };
+    di_options_t opts = { false, false, false };
+    bool strict = false;
     bool any_filter = false;
     bool options_done = false;
     const char *target_path = NULL;
@@ -45,6 +49,8 @@ int main(int argc, char **argv) {
         } else if (is_option && strcmp(arg, "--members") == 0) {
             opts.show_members = true;
             any_filter = true;
+        } else if (is_option && strcmp(arg, "--strict-rootless") == 0) {
+            strict = true;
         } else if (is_option && strcmp(arg, "--control") == 0) {
             opts.show_control = true;
             any_filter = true;
@@ -70,6 +76,7 @@ int main(int argc, char **argv) {
     if (!any_filter) {
         opts = di_default_options();
     }
+    opts.strict_rootless = strict;
 
     di_status_t st = di_inspect_file(target_path, &opts, stdout, NULL);
 
@@ -81,6 +88,9 @@ int main(int argc, char **argv) {
 
     if (st != DI_OK) {
         fprintf(stderr, "Error inspecting '%s': %s\n", target_path, di_status_string(st));
+        if (st == DI_ERR_INCOMPLETE) {
+            return 3;
+        }
         return (st == DI_ERR_IO || st == DI_ERR_INVALID_ARG || st == DI_ERR_TOO_LARGE) ? 1 : 2;
     }
 

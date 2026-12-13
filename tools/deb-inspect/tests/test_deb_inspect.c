@@ -54,12 +54,13 @@ static di_status_t inspect_capture(const uint8_t *buf, size_t len, const di_opti
 /* ---------- Fixture builders ---------- */
 
 typedef struct {
-    uint8_t data[24576];
+    uint8_t data[1536 * 1024]; /* room for a 1 MiB control file */
     size_t len;
 } blob_t;
 
 static blob_t g_tar;
 static blob_t g_deb;
+static blob_t g_data; /* custom data.tar payload; len 0 = empty tar */
 
 static void blob_put(blob_t *b, const void *src, size_t n) {
     if (b->len + n > sizeof(b->data)) {
@@ -187,6 +188,8 @@ static void make_deb(const char *ctl_name, const char *data_name) {
             ar_add(&g_deb, nm, xz, sizeof(xz));
         } else if (l >= 4 && strcmp(nm + l - 4, ".zst") == 0) {
             ar_add(&g_deb, nm, zst, sizeof(zst));
+        } else if (g_data.len != 0) {
+            ar_add(&g_deb, nm, g_data.data, g_data.len);
         } else {
             ar_add(&g_deb, nm, plain_tar, sizeof(plain_tar));
         }
@@ -595,7 +598,8 @@ static void test_control_rejects(void) {
         { "Package: foo\nArchitecture: all\nMaintainer: m\nDepends: x\nDescription: d\n", "control: missing Version" },
         { "Package: foo\nVersion: 1\nMaintainer: m\nDepends: x\nDescription: d\n", "control: missing Architecture" },
         { "Package: foo\nVersion: 1\nArchitecture: all\nDepends: x\nDescription: d\n", "control: missing Maintainer" },
-        { "Package: foo\nVersion: 1\nArchitecture: all\nMaintainer: m\nDescription: d\n", "control: missing Depends" },
+        { "Package: foo\nVersion: 1\nArchitecture: all\nMaintainer: m\nDepends:\nDescription: d\n",
+          "control: empty Depends" },
         { "Package: foo\nVersion: 1\nArchitecture: all\nMaintainer: m\nDepends: x\n", "control: missing Description" },
         { "Package: foo\nVersion: 1\nArchitecture: all\nMaintainer: m\nDepends: x\nDescription:\n long\n",
           "control: empty Description synopsis" },
@@ -626,6 +630,14 @@ static void test_control_rejects(void) {
           "control: space in package name" },
         { "Package: foo\nVersion: abc\nArchitecture: all\nMaintainer: m\nDepends: x\nDescription: d\n",
           "control: version not starting with digit" },
+        { "Package: foo\nVersion: :1\nArchitecture: all\nMaintainer: m\nDescription: d\n", "control: empty epoch" },
+        { "Package: foo\nVersion: a:1\nArchitecture: all\nMaintainer: m\nDescription: d\n", "control: non-numeric epoch" },
+        { "Package: foo\nVersion: 1:\nArchitecture: all\nMaintainer: m\nDescription: d\n", "control: empty upstream after epoch" },
+        { "Package: foo\nVersion: 1:2:3\nArchitecture: all\nMaintainer: m\nDescription: d\n", "control: colon in upstream" },
+        { "Package: foo\nVersion: 1.0-\nArchitecture: all\nMaintainer: m\nDescription: d\n", "control: empty revision" },
+        { "Package: foo\nVersion: -1\nArchitecture: all\nMaintainer: m\nDescription: d\n", "control: empty upstream before revision" },
+        { "Package: foo\nVersion: 1_0\nArchitecture: all\nMaintainer: m\nDescription: d\n", "control: bad version character" },
+        { "Package: foo\nVersion: 1.0-1:2\nArchitecture: all\nMaintainer: m\nDescription: d\n", "control: colon in revision" },
         { "Package: foo\nVersion: 1 2\nArchitecture: all\nMaintainer: m\nDepends: x\nDescription: d\n",
           "control: space in version" },
         { "Package: foo\nVersion: 1\nArchitecture: ARM64\nMaintainer: m\nDepends: x\nDescription: d\n",
@@ -667,6 +679,312 @@ static void test_control_rejects(void) {
     EXPECT_EQ(check_deb(), DI_ERR_BAD_CONTROL, "control: too many fields");
 }
 
+
+static void test_leaf_and_version(void) {
+    /* Leaf package (e.g. Procursus base) without Depends is valid. */
+    make_control_tar("Package: base\nVersion: 1000\nArchitecture: iphoneos-arm64\nMaintainer: m\nDescription: d\n");
+    make_deb("control.tar", "data.tar");
+    di_summary_t s;
+    EXPECT_EQ(inspect_capture(g_deb.data, g_deb.len, NULL, &s), DI_OK, "leaf: no Depends accepted");
+    EXPECT_EQ(s.control_field_count, 5, "leaf: 5 fields");
+    EXPECT_CONTAINS("Depends: (none)", "leaf: Depends printed as (none)");
+
+    make_valid();
+    EXPECT_EQ(inspect_capture(g_deb.data, g_deb.len, NULL, NULL), DI_OK, "leaf: normal package still valid");
+    EXPECT_NOT_CONTAINS("(none)", "leaf: no (none) when Depends present");
+
+    static const char *const good[] = { "1", "1.0", "1:1.0", "0:1", "12:1.2.3+dfsg~rc1-0ubuntu1", "1.0-1-2", "2.0~rc1" };
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); ++i) {
+        char ctl[160];
+        snprintf(ctl, sizeof(ctl), "Package: foo\nVersion: %s\nArchitecture: all\nMaintainer: m\nDescription: d\n", good[i]);
+        make_control_tar(ctl);
+        make_deb("control.tar", "data.tar");
+        EXPECT_EQ(check_deb(), DI_OK, good[i]);
+    }
+}
+
+static void test_tar_normalization(void) {
+    /* A single control entry written in a redundant way is found. */
+    g_tar.len = 0;
+    tar_add(&g_tar, "././control", '0', VALID_CONTROL, strlen(VALID_CONTROL));
+    tar_end(&g_tar);
+    make_deb("control.tar", "data.tar");
+    EXPECT_EQ(check_deb(), DI_OK, "normalize: ././control accepted");
+
+    /* Duplicates that only differ by redundant "./" and "//". */
+    static const char *const second[] = { "control", "././control", "./control/", ".//control" };
+    for (size_t i = 0; i < sizeof(second) / sizeof(second[0]); ++i) {
+        g_tar.len = 0;
+        tar_add(&g_tar, "./control", '0', VALID_CONTROL, strlen(VALID_CONTROL));
+        tar_add(&g_tar, second[i], '0', VALID_CONTROL, strlen(VALID_CONTROL));
+        tar_end(&g_tar);
+        make_deb("control.tar", "data.tar");
+        EXPECT_EQ(check_deb(), DI_ERR_BAD_TAR, second[i]);
+    }
+
+    /* File/directory collisions. */
+    g_tar.len = 0;
+    tar_add(&g_tar, "./a", '0', "x", 1);
+    tar_add(&g_tar, "a/", '5', "", 0);
+    tar_add(&g_tar, "./control", '0', VALID_CONTROL, strlen(VALID_CONTROL));
+    tar_end(&g_tar);
+    make_deb("control.tar", "data.tar");
+    EXPECT_EQ(check_deb(), DI_ERR_BAD_TAR, "normalize: file then dir with same path");
+
+    g_tar.len = 0;
+    tar_add(&g_tar, "./a", '0', "x", 1);
+    tar_add(&g_tar, ".//a//b", '0', "x", 1);
+    tar_add(&g_tar, "./control", '0', VALID_CONTROL, strlen(VALID_CONTROL));
+    tar_end(&g_tar);
+    make_deb("control.tar", "data.tar");
+    EXPECT_EQ(check_deb(), DI_ERR_BAD_TAR, "normalize: file is parent of later entry");
+
+    g_tar.len = 0;
+    tar_add(&g_tar, "./a/b", '0', "x", 1);
+    tar_add(&g_tar, "./a", '0', "x", 1);
+    tar_add(&g_tar, "./control", '0', VALID_CONTROL, strlen(VALID_CONTROL));
+    tar_end(&g_tar);
+    make_deb("control.tar", "data.tar");
+    EXPECT_EQ(check_deb(), DI_ERR_BAD_TAR, "normalize: file replaces earlier parent dir");
+
+    g_tar.len = 0;
+    tar_add(&g_tar, "./a", '5', "", 0);
+    tar_add(&g_tar, "./a/b", '0', "x", 1);
+    tar_add(&g_tar, "./ab", '0', "x", 1);
+    tar_add(&g_tar, "./control", '0', VALID_CONTROL, strlen(VALID_CONTROL));
+    tar_end(&g_tar);
+    make_deb("control.tar", "data.tar");
+    EXPECT_EQ(check_deb(), DI_OK, "normalize: dir parent and similar-prefix sibling are fine");
+
+    /* "." as a file. */
+    g_tar.len = 0;
+    tar_add(&g_tar, "./", '0', "", 0);
+    tar_end(&g_tar);
+    make_deb("control.tar", "data.tar");
+    EXPECT_EQ(check_deb(), DI_ERR_UNSAFE_PATH, "normalize: '.' as a regular file rejected");
+}
+
+static void test_tar_framing(void) {
+    /* Only one zero end block. */
+    g_tar.len = 0;
+    tar_add(&g_tar, "./control", '0', VALID_CONTROL, strlen(VALID_CONTROL));
+    static const uint8_t zeros[512] = { 0 };
+    blob_put(&g_tar, zeros, sizeof(zeros));
+    make_deb("control.tar", "data.tar");
+    EXPECT_EQ(check_deb(), DI_ERR_TRUNCATED, "framing: single end block rejected");
+
+    /* Bad version bytes. */
+    g_tar.len = 0;
+    size_t at = tar_add(&g_tar, "./control", '0', VALID_CONTROL, strlen(VALID_CONTROL));
+    memcpy(g_tar.data + at + 263, "01", 2);
+    tar_fix_checksum(g_tar.data + at);
+    tar_end(&g_tar);
+    make_deb("control.tar", "data.tar");
+    EXPECT_EQ(check_deb(), DI_ERR_BAD_TAR, "framing: bad ustar version rejected");
+
+    /* Mixed POSIX magic with GNU version. */
+    g_tar.len = 0;
+    at = tar_add(&g_tar, "./control", '0', VALID_CONTROL, strlen(VALID_CONTROL));
+    memcpy(g_tar.data + at + 257, "ustar\0 \0", 8);
+    tar_fix_checksum(g_tar.data + at);
+    tar_end(&g_tar);
+    make_deb("control.tar", "data.tar");
+    EXPECT_EQ(check_deb(), DI_ERR_BAD_TAR, "framing: mixed magic/version rejected");
+
+    /* GNU "ustar  \0" is what GNU tar writes: accepted. */
+    g_tar.len = 0;
+    at = tar_add(&g_tar, "./control", '0', VALID_CONTROL, strlen(VALID_CONTROL));
+    memcpy(g_tar.data + at + 257, "ustar  \0", 8);
+    tar_fix_checksum(g_tar.data + at);
+    tar_end(&g_tar);
+    make_deb("control.tar", "data.tar");
+    EXPECT_EQ(check_deb(), DI_OK, "framing: GNU magic accepted");
+
+    /* Zero block followed by a non-zero tail. */
+    g_tar.len = 0;
+    tar_add(&g_tar, "./control", '0', VALID_CONTROL, strlen(VALID_CONTROL));
+    tar_end(&g_tar);
+    blob_put(&g_tar, "x", 1);
+    make_deb("control.tar", "data.tar");
+    EXPECT_EQ(check_deb(), DI_ERR_BAD_TAR, "framing: junk after end blocks rejected");
+}
+
+static char g_ctl_big[1024 * 1024 + 8];
+
+static void test_control_cap(void) {
+    /* Pad the control file with continuation lines to an exact size. */
+    static const size_t sizes[2] = { 1024U * 1024U, 1024U * 1024U + 1U };
+    for (int k = 0; k < 2; ++k) {
+        size_t n = strlen(VALID_CONTROL);
+        memcpy(g_ctl_big, VALID_CONTROL, n);
+        while (n < sizes[k]) {
+            size_t take = sizes[k] - n;
+            if (take > 64U) {
+                take = 64U;
+            }
+            if (take == 1U) {
+                g_ctl_big[n++] = '\n'; /* trailing blank line */
+                break;
+            }
+            g_ctl_big[n] = ' ';
+            memset(g_ctl_big + n + 1U, 'x', take - 2U);
+            g_ctl_big[n + take - 1U] = '\n';
+            n += take;
+        }
+        g_tar.len = 0;
+        tar_add(&g_tar, "./control", '0', g_ctl_big, sizes[k]);
+        tar_end(&g_tar);
+        make_deb("control.tar", "data.tar");
+        EXPECT_EQ(check_deb(), k == 0 ? DI_OK : DI_ERR_BAD_CONTROL,
+                  k == 0 ? "cap: control of exactly 1 MiB accepted" : "cap: control of 1 MiB + 1 rejected");
+    }
+}
+
+static void set_link(size_t at, const char *target) {
+    memcpy(g_data.data + at + 157, target, strlen(target));
+    tar_fix_checksum(g_data.data + at);
+}
+
+static di_status_t check_strict(void) {
+    di_options_t o = { .show_members = true, .show_control = true, .strict_rootless = true };
+    return inspect_capture(g_deb.data, g_deb.len, &o, NULL);
+}
+
+static void strict_control(const char *arch) {
+    char ctl[200];
+    snprintf(ctl, sizeof(ctl), "Package: foo\nVersion: 1\nArchitecture: %s\nMaintainer: m\nDescription: d\n", arch);
+    make_control_tar(ctl);
+}
+
+static void test_strict_rootless(void) {
+    /* Valid rootless payload, including ancestor dirs, regular file, symlinks and hard link. */
+    strict_control("iphoneos-arm64");
+    g_data.len = 0;
+    tar_add(&g_data, "./", '5', "", 0);
+    tar_add(&g_data, "./var/", '5', "", 0);
+    tar_add(&g_data, "./var/jb/", '5', "", 0);
+    tar_add(&g_data, "./var/jb/usr/bin/", '5', "", 0);
+    tar_add(&g_data, "./var/jb/usr/bin/x", '0', "abc", 3);
+    size_t at = tar_add(&g_data, "./var/jb/usr/bin/rel", '2', "", 0);
+    set_link(at, "x");
+    at = tar_add(&g_data, "./var/jb/usr/bin/up", '2', "", 0);
+    set_link(at, "../../usr/./bin/x");
+    at = tar_add(&g_data, "./var/jb/usr/bin/abs", '2', "", 0);
+    set_link(at, "/var/jb/usr/bin/x");
+    at = tar_add(&g_data, "./var/jb/usr/bin/hard", '1', "", 0);
+    set_link(at, "./var/jb/usr/bin/x");
+    tar_end(&g_data);
+    make_deb("control.tar", "data.tar");
+    di_summary_t s;
+    di_options_t o = { .show_members = true, .show_control = true, .strict_rootless = true };
+    EXPECT_EQ(inspect_capture(g_deb.data, g_deb.len, &o, &s), DI_OK, "strict: valid rootless package");
+    EXPECT_EQ(s.data_entry_count, 9, "strict: 9 payload entries checked");
+    EXPECT_CONTAINS("Policy: strict-rootless satisfied", "strict: policy line printed");
+    EXPECT_EQ(check_deb(), DI_OK, "strict: same package valid without the flag");
+
+    /* Architecture allowlist. */
+    static const struct {
+        const char *arch;
+        di_status_t strict_expect;
+    } archs[] = {
+        { "iphoneos-arm64", DI_OK }, { "all", DI_OK }, { "iphoneos-arm", DI_ERR_BAD_CONTROL },
+        { "darwin-arm64", DI_ERR_BAD_CONTROL }, { "iphoneos-arm64e", DI_ERR_BAD_CONTROL },
+    };
+    g_data.len = 0;
+    for (size_t i = 0; i < sizeof(archs) / sizeof(archs[0]); ++i) {
+        strict_control(archs[i].arch);
+        make_deb("control.tar", "data.tar");
+        EXPECT_EQ(check_strict(), archs[i].strict_expect, archs[i].arch);
+        EXPECT_EQ(check_deb(), DI_OK, "strict: any valid architecture passes without the flag");
+    }
+
+    /* Payload path policy. */
+    static const struct {
+        const char *name;
+        char type;
+        const char *link;
+        di_status_t expect;
+        const char *msg;
+    } pay[] = {
+        { "./usr/bin/x", '0', "", DI_ERR_UNSAFE_PATH, "strict: path outside var/jb rejected" },
+        { "./var/jbx/x", '0', "", DI_ERR_UNSAFE_PATH, "strict: var/jbx rejected" },
+        { "./var/x", '0', "", DI_ERR_UNSAFE_PATH, "strict: file under var but not var/jb" },
+        { "./var/jb", '0', "", DI_ERR_UNSAFE_PATH, "strict: var/jb as a file rejected" },
+        { "../var/jb/x", '0', "", DI_ERR_UNSAFE_PATH, "strict: .. rejected" },
+        { "./var/jb/../x", '0', "", DI_ERR_UNSAFE_PATH, "strict: .. inside var/jb rejected" },
+        { "/var/jb/x", '0', "", DI_ERR_UNSAFE_PATH, "strict: absolute path rejected" },
+        { "./etc/", '5', "", DI_ERR_UNSAFE_PATH, "strict: directory outside var/jb rejected" },
+        { "./var/jb/l", '2', "/etc/passwd", DI_ERR_UNSAFE_PATH, "strict: absolute symlink outside rejected" },
+        { "./var/jb/l", '2', "/var/jbx/a", DI_ERR_UNSAFE_PATH, "strict: absolute symlink to var/jbx rejected" },
+        { "./var/jb/l", '2', "/var/jb/../../etc", DI_ERR_UNSAFE_PATH, "strict: absolute symlink with .. escape rejected" },
+        { "./var/jb/l", '2', "../x", DI_ERR_UNSAFE_PATH, "strict: relative symlink escaping var/jb rejected" },
+        { "./var/jb/a/b/l", '2', "../../../../etc", DI_ERR_UNSAFE_PATH, "strict: deep relative symlink escape rejected" },
+        { "./var/jb/l", '2', "../../etc", DI_ERR_UNSAFE_PATH, "strict: symlink above var rejected" },
+        { "./var/jb/l", '2', "", DI_ERR_UNSAFE_PATH, "strict: empty symlink target rejected" },
+        { "./var/jb/h", '1', "etc/passwd", DI_ERR_UNSAFE_PATH, "strict: hard link outside var/jb rejected" },
+        { "./var/jb/h", '1', "../var/jb/x", DI_ERR_UNSAFE_PATH, "strict: hard link with .. rejected" },
+        { "./var/jb/h", '1', "/var/jb/x", DI_ERR_UNSAFE_PATH, "strict: absolute hard link rejected" },
+        { "./var/jb/d", '3', "", DI_ERR_UNSAFE_PATH, "strict: device rejected" },
+        { "./var/jb/p", 'x', "", DI_ERR_BAD_TAR, "strict: pax header unsupported (fail closed)" },
+    };
+    strict_control("iphoneos-arm64");
+    for (size_t i = 0; i < sizeof(pay) / sizeof(pay[0]); ++i) {
+        g_data.len = 0;
+        at = tar_add(&g_data, pay[i].name, pay[i].type, "", 0);
+        if (pay[i].link[0] != '\0') {
+            set_link(at, pay[i].link);
+        }
+        tar_end(&g_data);
+        make_deb("control.tar", "data.tar");
+        EXPECT_EQ(check_strict(), pay[i].expect, pay[i].msg);
+        EXPECT_EQ(strlen(g_text), 0, "strict: nothing printed on policy failure");
+        EXPECT_EQ(check_deb(), DI_OK, "strict: data.tar is not inspected without the flag");
+    }
+
+    /* Bad checksum in the payload is caught under strict only. */
+    g_data.len = 0;
+    at = tar_add(&g_data, "./var/jb/x", '0', "", 0);
+    g_data.data[at + 148] ^= 1U;
+    tar_end(&g_data);
+    make_deb("control.tar", "data.tar");
+    EXPECT_EQ(check_strict(), DI_ERR_BAD_TAR, "strict: bad payload checksum rejected");
+
+    /* Compressed members: strict can never approve (exit code 3 in the CLI). */
+    g_data.len = 0;
+    strict_control("iphoneos-arm64");
+    static const struct {
+        const char *ctl;
+        const char *data;
+    } comp[] = {
+        { "control.tar", "data.tar.gz" }, { "control.tar", "data.tar.xz" }, { "control.tar", "data.tar.zst" },
+        { "control.tar.gz", "data.tar" }, { "control.tar.xz", "data.tar" }, { "control.tar.zst", "data.tar" },
+        { "control.tar.gz", "data.tar.xz" },
+    };
+    for (size_t i = 0; i < sizeof(comp) / sizeof(comp[0]); ++i) {
+        make_deb(comp[i].ctl, comp[i].data);
+        EXPECT_EQ(check_strict(), DI_ERR_INCOMPLETE, "strict: compressed member gives DI_ERR_INCOMPLETE");
+        EXPECT_EQ(strlen(g_text), 0, "strict: nothing printed on INCOMPLETE");
+        EXPECT_EQ(check_deb(), DI_OK, "strict: compressed members fine without the flag");
+    }
+
+    /* A checkable violation wins over INCOMPLETE. */
+    strict_control("iphoneos-arm");
+    make_deb("control.tar", "data.tar.gz");
+    EXPECT_EQ(check_strict(), DI_ERR_BAD_CONTROL, "strict: bad arch beats INCOMPLETE");
+    g_data.len = 0;
+    tar_add(&g_data, "./etc/x", '0', "", 0);
+    tar_end(&g_data);
+    strict_control("all");
+    make_deb("control.tar.gz", "data.tar");
+    EXPECT_EQ(check_strict(), DI_ERR_UNSAFE_PATH, "strict: bad payload beats INCOMPLETE");
+    g_data.len = 0;
+
+    /* Strict flag with out == NULL still validates. */
+    strict_control("iphoneos-arm");
+    make_deb("control.tar", "data.tar");
+    EXPECT_EQ(di_inspect_buffer(g_deb.data, g_deb.len, &o, NULL, NULL), DI_ERR_BAD_CONTROL, "strict: out NULL still enforces");
+}
+
 static void test_output(void) {
     /* Errors write nothing. */
     make_valid();
@@ -695,11 +1013,11 @@ static void test_output(void) {
 
     /* Section selection. */
     make_valid();
-    di_options_t only_members = { true, false };
+    di_options_t only_members = { .show_members = true };
     EXPECT_EQ(inspect_capture(g_deb.data, g_deb.len, &only_members, NULL), DI_OK, "output: members only");
     EXPECT_CONTAINS("== Members ==", "output: members section shown");
     EXPECT_NOT_CONTAINS("== Control ==", "output: control section hidden");
-    di_options_t only_control = { false, true };
+    di_options_t only_control = { .show_control = true };
     EXPECT_EQ(inspect_capture(g_deb.data, g_deb.len, &only_control, NULL), DI_OK, "output: control only");
     EXPECT_NOT_CONTAINS("== Members ==", "output: members section hidden");
     EXPECT_CONTAINS("Architecture: iphoneos-arm64", "output: control fields shown");
@@ -727,7 +1045,7 @@ static void test_output(void) {
 }
 
 static void test_status_strings(void) {
-    for (int i = 0; i <= (int)DI_ERR_BAD_CONTROL; ++i) {
+    for (int i = 0; i <= (int)DI_ERR_INCOMPLETE; ++i) {
         const char *s = di_status_string((di_status_t)i);
         EXPECT_TRUE(s != NULL && s[0] != '\0' && strcmp(s, "unknown error") != 0, "status string defined");
     }
@@ -801,6 +1119,11 @@ int main(void) {
     test_members();
     test_tar_rejects();
     test_control_rejects();
+    test_leaf_and_version();
+    test_tar_normalization();
+    test_tar_framing();
+    test_control_cap();
+    test_strict_rootless();
     test_output();
     test_status_strings();
     test_files();
